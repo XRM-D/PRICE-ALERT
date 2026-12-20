@@ -1,4 +1,4 @@
-# DMRX ALERT | bot.py | v71 · 19 Dec 2026 · 09:06 AM IST
+# DMRX ALERT | bot.py | v75 · 20 Dec 2026 · 06:26 PM IST
 import asyncio
 import time
 import csv
@@ -1137,7 +1137,7 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None,
             _prev_cpns_v = json.loads(_prev_p_obj.coupons_json or "[]")
         except Exception:
             _prev_cpns_v = None
-    _verify_cpns = not str(trigger or "").startswith("AUTO_")
+    _verify_cpns = False  # 10 cr fast mode: verified Ajio PDP + checkout rules (0 extra cart credits)
     _force_ref = str(trigger or "").upper() in ("REFRESH", "CHECK_ALL", "TRACK")
     try:
         scraped = await fetch_any_product(
@@ -5767,7 +5767,8 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0, sco
             oos_sec = max(0.0, (d["tail_end_dt"] - lw["end"]).total_seconds())
             lines.append(f" ┊ {ic_sz} {html.escape(sz_k)}: ⛔ OOS {_exact_dur(oos_sec)} · {rc}× in · live {_exact_dur(d['sz_total_sec'].get(sz_k, 0))}")
         else:
-            lines.append(f" ┊ {ic_sz} {html.escape(sz_k)}: ⛔ Never in stock yet")
+            _never_dur = _exact_dur(max(0.0, float(d.get("tracked_sec") or 0.0)))
+            lines.append(f" ┊ {ic_sz} {html.escape(sz_k)}: ⛔ OOS {_never_dur} · Never in stock yet")
         shown_sz_sum += 1
     lines.append(" ┊")
 
@@ -5941,12 +5942,14 @@ def _render_product_detail_analytics_bundle(
                     oos_dur = _exact_dur(max(0.0, (d["tail_end_dt"] - wins[-1]["end"]).total_seconds()))
                     now_st = f"⛔ OOS ({oos_dur})"
                 else:
-                    now_st = "⛔ OOS"
+                    _tr_s = max(0.0, float(d.get("tracked_sec") or 0.0))
+                    now_st = f"⛔ OOS ({_exact_dur(_tr_s)})" if _tr_s > 0 else "⛔ OOS"
 
+                _oos_tot_d = _exact_dur(max(0.0, float(d.get("tracked_sec") or 0.0) - float(d["sz_total_sec"].get(sz_n, 0.0))))
                 lines_s.append("")
                 lines_s.append(f"{ic_sz} {html.escape(sz_n)} · {now_st}")
                 lines_s.append(f"🔁 {rc}× in · {rm}× out")
-                lines_s.append(f"⏳ Live total ▸ {tot_d}")
+                lines_s.append(f"⏳ Live ▸ {tot_d}  ·  OOS total ▸ {_oos_tot_d}")
                 if wins:
                     for w in reversed(wins[-max_wins:]):
                         st_lbl = _fmt_rel_dot(w["start"]) + (" (start)" if w.get("is_initial") else "")
@@ -6356,12 +6359,12 @@ async def cmd_setfees(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     args = context.args or []
     if len(args) != 3:
-        await update.message.reply_text("<b>Usage: <code>/setfees 49 799 23</code></b>", parse_mode=ParseMode.HTML)
+        await update.message.reply_text("<b>Usage: <code>/setfees 49 999 23</code></b>", parse_mode=ParseMode.HTML)
         return
     try:
         d_fee, free_min, p_fee = int(args[0]), int(args[1]), int(args[2])
     except ValueError:
-        await update.message.reply_text("<b>❌ Enter 3 numbers, e.g. <code>/setfees 49 799 23</code></b>", parse_mode=ParseMode.HTML)
+        await update.message.reply_text("<b>❌ Enter 3 numbers, e.g. <code>/setfees 49 999 23</code></b>", parse_mode=ParseMode.HTML)
         return
     db = SessionLocal()
     try:
@@ -7100,7 +7103,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, _overr
             nums = re.findall(r"\d+", text)
             if len(nums) != 3:
                 PENDING_INPUT[chat_id] = state_obj
-                await update.message.reply_text("<b>❌ Send 3 numbers: <code>delivery free_min platform</code> (e.g. <code>49 799 23</code>)</b>", parse_mode=ParseMode.HTML)
+                await update.message.reply_text("<b>❌ Send 3 numbers: <code>delivery free_min platform</code> (e.g. <code>49 999 23</code>)</b>", parse_mode=ParseMode.HTML)
                 return
             db = SessionLocal()
             try:
@@ -7878,7 +7881,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             elif sub == "fees":
                 PENDING_INPUT[chat_id] = {"mode": "fees"}
                 await q.message.reply_text(
-                    "<b>🚚 Send 3 numbers: <code>delivery free_min platform</code>\nExample: <code>49 799 23</code></b>",
+                    "<b>🚚 Send 3 numbers: <code>delivery free_min platform</code>\nExample: <code>49 999 23</code></b>",
                     parse_mode=ParseMode.HTML,
                     reply_markup=InlineKeyboardMarkup([[styled_btn("❌ Cancel", callback_data="cfg:cancel", style="danger")]]),
                 )

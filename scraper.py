@@ -1,9 +1,10 @@
-# DMRX ALERT | scraper.py | v71 · 19 Dec 2026 · 09:06 AM IST
+# DMRX ALERT | scraper.py | v75 · 20 Dec 2026 · 06:26 PM IST
 import logging
 logger = logging.getLogger("scraper")
 import asyncio
 import json
 import os
+import random
 import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -14,7 +15,7 @@ COOKIES_FILE = os.getenv("AJIO_COOKIES_FILE", "ajio_cookies.json")
 COOKIES_POOL_FILE = os.getenv("AJIO_COOKIES_POOL_FILE", "ajio_cookies_pool.json")
 
 DEFAULT_DELIVERY_FEE = int(os.getenv("AJIO_DELIVERY_FEE", "49"))
-DEFAULT_FREE_DELIVERY_MIN = int(os.getenv("AJIO_FREE_DELIVERY_MIN", "799"))
+DEFAULT_FREE_DELIVERY_MIN = int(os.getenv("AJIO_FREE_DELIVERY_MIN", "999"))
 DEFAULT_PLATFORM_FEE = int(os.getenv("AJIO_PLATFORM_FEE", "23"))
 
 # Supports Ajio web links AND all Ajio mobile app share links (ajioapps.onelink.me, ajio.page.link, ajiio.in)
@@ -583,11 +584,11 @@ def _extract_min_qty(code: str, desc: str) -> int:
 
 
 # Verified real Ajio Cart minimum-order & cap rules (guards against Ajio PDP omitting hidden cart thresholds)
-_KNOWN_AJIO_COUPON_RULES: Dict[str, Dict[str, int]] = {
-    "NEW30": {"min_purchase": 0, "pct": 30, "cap": 400},
-    "20NEW": {"min_purchase": 0, "pct": 20, "cap": 300},
-    "NEW20": {"min_purchase": 0, "pct": 20, "cap": 300},
-    "FREEDEL": {"min_purchase": 499},
+_KNOWN_AJIO_COUPON_RULES: Dict[str, Dict[str, Any]] = {
+    "NEW30": {"min_purchase": 499, "pct": 30, "cap": 400, "free_delivery": True},
+    "20NEW": {"min_purchase": 0, "pct": 20, "cap": 300, "free_delivery": False},
+    "NEW20": {"min_purchase": 0, "pct": 20, "cap": 300, "free_delivery": False},
+    "FREEDEL": {"min_purchase": 499, "free_delivery": True},
     "NEW500": {"min_purchase": 1499, "flat": 500},
     "NEW1000": {"min_purchase": 2999, "flat": 1000},
 }
@@ -611,7 +612,7 @@ def evaluate_coupon(selling_price: int, coupon: Dict[str, Any]) -> Dict[str, Any
 
     desc_min = _extract_min_purchase(desc)
     struct_min = _parse_int(coupon.get("min_purchase") or coupon.get("min_order_value"))
-    known_min = int(known.get("min_purchase") or 0) if not desc else 0
+    known_min = int(known.get("min_purchase") or 0) if (desc_min == 0 and struct_min == 0) else 0
     min_req = max(desc_min, struct_min, known_min)
 
     desc_qty = _extract_min_qty(code, desc)
@@ -619,6 +620,11 @@ def evaluate_coupon(selling_price: int, coupon: Dict[str, Any]) -> Dict[str, Any
     min_qty = max(1, desc_qty, struct_qty)
 
     is_free_deliv = _is_free_delivery_coupon(code, desc)
+    includes_free_deliv = (
+        is_free_deliv
+        or bool(known.get("free_delivery"))
+        or bool(re.search(r"free\s+(?:delivery|shipping)", desc, re.I))
+    )
     is_new_user = bool(re.search(r"(?:NEW\d+|\d+NEW|FIRST|WELCOME)", code, re.I)) or "first order" in desc.lower()
 
     if cart_verified and coupon.get("cart_eligible") is not None:
@@ -644,6 +650,7 @@ def evaluate_coupon(selling_price: int, coupon: Dict[str, Any]) -> Dict[str, Any
             "is_new_user": is_new_user,
             "cart_verified": cart_verified,
             "is_bank_offer": is_bank_offer,
+            "includes_free_deliv": includes_free_deliv,
         }
 
     if not eligible:
@@ -659,6 +666,7 @@ def evaluate_coupon(selling_price: int, coupon: Dict[str, Any]) -> Dict[str, Any
             "is_new_user": is_new_user,
             "cart_verified": cart_verified,
             "is_bank_offer": is_bank_offer,
+            "includes_free_deliv": includes_free_deliv,
         }
 
     # Live Ajio Guest Cart exact savings takes highest precedence when verified
@@ -677,6 +685,7 @@ def evaluate_coupon(selling_price: int, coupon: Dict[str, Any]) -> Dict[str, Any
                 "is_new_user": is_new_user,
                 "cart_verified": True,
                 "is_bank_offer": is_bank_offer,
+                "includes_free_deliv": includes_free_deliv,
             }
 
     savings = 0
@@ -754,6 +763,7 @@ def evaluate_coupon(selling_price: int, coupon: Dict[str, Any]) -> Dict[str, Any
         "is_new_user": is_new_user,
         "cart_verified": cart_verified,
         "is_bank_offer": is_bank_offer,
+        "includes_free_deliv": includes_free_deliv,
     }
 
 
@@ -768,7 +778,7 @@ def calculate_final_bill(
     """
     Calculates exact Ajio final checkout bill using live scraped coupons:
     - Evaluates every scraped coupon against its real min-purchase condition.
-    - Waives Delivery Fee (FREE) whenever ANY coupon is applied, FREEDEL is eligible, or price >= free_delivery_min.
+    - Waives Delivery Fee (FREE) ONLY when FREEDEL is eligible (e.g. >= ₹499), selling_price >= free_delivery_min, or delivery_fee_cfg <= 0.
     - Uses Ajio's actual ₹23 Platform Fee (or live scraped platform fee if returned by Ajio).
     """
     evaluated = [evaluate_coupon(selling_price, c) for c in (coupons or [])]
@@ -792,12 +802,16 @@ def calculate_final_bill(
 
     coupon_note = ""
     sel = (selected_coupon or "").strip()
+    applied_freedel_only = False
     if sel == "__NONE__":
         best_ev = None
         coupon_note = "Showing base price without coupon."
     elif sel:
         matched = next((ev for ev in evaluated if ev["code"].upper() == sel.upper()), None)
-        if matched and matched["eligible"] and not matched["is_free_deliv"]:
+        if matched and matched["eligible"] and matched["is_free_deliv"]:
+            best_ev = None
+            applied_freedel_only = True
+        elif matched and matched["eligible"] and not matched["is_free_deliv"]:
             best_ev = matched
         elif matched and not matched["eligible"]:
             need = max(0, matched["min_purchase"] - selling_price)
@@ -808,44 +822,53 @@ def calculate_final_bill(
             best_ev = discount_coupons[0] if discount_coupons else None
     else:
         best_ev = discount_coupons[0] if discount_coupons else None
+        # If no discount coupon saves more than delivery_fee_cfg (or none available) and FREEDEL is eligible, use FREEDEL
+        if (
+            free_deliv_coupon
+            and delivery_fee_cfg > 0
+            and selling_price < free_delivery_min
+            and (not best_ev or (not best_ev.get("includes_free_deliv") and int(best_ev.get("savings") or 0) < delivery_fee_cfg))
+        ):
+            best_ev = None
+            applied_freedel_only = True
 
-    best_code = best_ev["code"] if best_ev else ""
+    best_code = best_ev["code"] if best_ev else (free_deliv_coupon if applied_freedel_only else "")
     best_savings = best_ev["savings"] if best_ev else 0
-    best_desc = best_ev["description"] if best_ev else ""
+    best_desc = best_ev["description"] if best_ev else ("Free delivery coupon" if applied_freedel_only else "")
 
     discounted_subtotal = max(0, selling_price - best_savings)
 
-    if sel == "__NONE__":
-        if selling_price >= free_delivery_min or delivery_fee_cfg <= 0:
-            delivery_fee = 0
-            delivery_reason = "FREE"
-        else:
-            delivery_fee = delivery_fee_cfg
-            delivery_reason = f"₹{delivery_fee_cfg}"
-    elif best_code and best_savings > 0:
+    # Exact Ajio non-stacking delivery rule (1 coupon per order):
+    # - FREE when selling_price >= free_delivery_min (₹999) or delivery_fee_cfg <= 0
+    # - FREE when applied coupon bundles free delivery (e.g. NEW30 >= ₹499)
+    # - FREE when FREEDEL itself is applied solo (not stacked with 20NEW)
+    # - Otherwise ₹49 (e.g. 20NEW or No Coupon under ₹999)
+    if delivery_fee_cfg <= 0:
         delivery_fee = 0
-        delivery_reason = f"FREE with {best_code}"
-    elif free_deliv_coupon:
-        delivery_fee = 0
-        delivery_reason = f"FREE via {free_deliv_coupon}"
+        delivery_reason = "FREE"
     elif selling_price >= free_delivery_min:
         delivery_fee = 0
         delivery_reason = "FREE"
-    elif delivery_fee_cfg > 0:
+    elif sel != "__NONE__" and best_ev and best_ev.get("includes_free_deliv"):
+        delivery_fee = 0
+        delivery_reason = f"FREE via {best_ev['code']}"
+    elif sel != "__NONE__" and applied_freedel_only and free_deliv_coupon:
+        delivery_fee = 0
+        delivery_reason = f"FREE via {free_deliv_coupon}"
+    else:
         delivery_fee = delivery_fee_cfg
         delivery_reason = f"₹{delivery_fee_cfg}"
-    else:
-        delivery_fee = 0
-        delivery_reason = "FREE"
 
     platform_fee = max(0, platform_fee_cfg)
     final_payable = discounted_subtotal + delivery_fee + platform_fee
 
-    all_user_deliv = (
-        0
-        if (best_all_user_ev or free_deliv_coupon or selling_price >= free_delivery_min or delivery_fee_cfg <= 0)
-        else max(0, delivery_fee_cfg)
+    _all_u_free = (
+        delivery_fee_cfg <= 0
+        or selling_price >= free_delivery_min
+        or (best_all_user_ev is not None and bool(best_all_user_ev.get("includes_free_deliv")))
+        or (best_all_user_ev is None and bool(free_deliv_coupon))
     )
+    all_user_deliv = 0 if _all_u_free else max(0, delivery_fee_cfg)
     all_user_payable = (
         max(0, selling_price - best_all_user_ev["savings"]) + all_user_deliv + platform_fee
         if best_all_user_ev
@@ -1460,56 +1483,97 @@ def _parse_ajio_cart_vouchers_payload(payload: Dict[str, Any], selling_price: in
             "cart_shortfall": shortfall if not eligible_flag else 0,
         })
 
-    for k in ("applicableVouchers", "applicableCoupons", "applicable", "validVouchers"):
-        arr = payload.get(k)
-        if isinstance(arr, list):
-            for v in arr:
-                _add_v(v, True)
-    for k in ("notApplicableVouchers", "inapplicableVouchers", "notApplicable", "ineligibleVouchers", "invalidVouchers"):
-        arr = payload.get(k)
-        if isinstance(arr, list):
-            for v in arr:
-                _add_v(v, False)
-    # Unified voucherList with per-item isApplicable boolean
-    for k in ("voucherList", "vouchers", "coupons"):
-        arr = payload.get(k)
-        if isinstance(arr, list):
-            for v in arr:
-                if isinstance(v, dict) and any(ak in v for ak in ("isApplicable", "applicable", "eligible", "isEligible")):
-                    elig = bool(
-                        v.get("isApplicable")
-                        if "isApplicable" in v
-                        else v.get("applicable", v.get("eligible", v.get("isEligible", False)))
-                    )
-                    _add_v(v, elig)
+    # Unwrap nested data / vouchers dicts if Ajio wraps the voucher lists
+    sources = [payload]
+    for wrap_k in ("data", "vouchers", "result", "cart"):
+        sub = payload.get(wrap_k)
+        if isinstance(sub, dict):
+            sources.append(sub)
+
+    for src in sources:
+        for k in ("applicableVouchers", "applicableCoupons", "applicable", "validVouchers"):
+            arr = src.get(k)
+            if isinstance(arr, list):
+                for v in arr:
+                    _add_v(v, True)
+        for k in ("notApplicableVouchers", "inapplicableVouchers", "notApplicable", "ineligibleVouchers", "invalidVouchers"):
+            arr = src.get(k)
+            if isinstance(arr, list):
+                for v in arr:
+                    _add_v(v, False)
+        for k in ("voucherList", "vouchers", "coupons"):
+            arr = src.get(k)
+            if isinstance(arr, list):
+                for v in arr:
+                    if isinstance(v, dict) and any(ak in v for ak in ("isApplicable", "applicable", "eligible", "isEligible")):
+                        elig = bool(
+                            v.get("isApplicable")
+                            if "isApplicable" in v
+                            else v.get("applicable", v.get("eligible", v.get("isEligible", False)))
+                        )
+                        _add_v(v, elig)
     return out
 
 
 _AJIO_GUEST_CART_BLOCKED_UNTIL = 0.0
 _AJIO_KEY_RECONCILE_CTR: Dict[str, int] = {}
 
+def _merge_set_cookies(existing_cookie_hdr: str, resp_headers: Any) -> str:
+    """Merges Set-Cookie values from an HTTP response into an existing Cookie request header."""
+    jar: Dict[str, str] = {}
+    for part in (existing_cookie_hdr or "").split(";"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            if k.strip():
+                jar[k.strip()] = v.strip()
+    raw_list: List[str] = []
+    try:
+        if hasattr(resp_headers, "get_list"):
+            raw_list = list(resp_headers.get_list("set-cookie") or [])
+        elif hasattr(resp_headers, "get"):
+            sc_v = resp_headers.get("set-cookie")
+            if sc_v:
+                raw_list = [sc_v]
+    except Exception:
+        pass
+    for sc_line in raw_list:
+        first_pair = str(sc_line).split(";", 1)[0].strip()
+        if "=" in first_pair:
+            k, v = first_pair.split("=", 1)
+            if k.strip():
+                jar[k.strip()] = v.strip()
+    return "; ".join(f"{k}={v}" for k, v in jar.items())
+
+
 async def verify_ajio_cart_coupons(
     variant_sku: str,
     selling_price: int,
     proxies: Optional[List[str]] = None,
     cookies: Optional[List[Dict[str, Any]]] = None,
-) -> Optional[List[Dict[str, Any]]]:
+    scraperapi_keys: Optional[List[str]] = None,
+    return_meta: bool = False,
+) -> Any:
     """
-    Best-effort live Ajio Guest Cart verifier (no login required):
+    Live Ajio Guest Cart voucher verifier (no login required):
     1) Creates an anonymous guest cart
     2) Adds 1st in-stock size variant_sku (qty=1)
     3) Fetches live cart applicable / not-applicable vouchers with exact You Save & Shop More values.
-    Returns None cleanly within <=7s if Akamai blocks guest cart POST from datacenter IPs (so PDP + verified rules take over).
+    Supports custom proxy pool (0 cr) and ScraperAPI sticky-session mobile routing (session_number).
+    Falls back cleanly if Akamai blocks guest cart POST, without breaking PDP scrape.
     """
     global _AJIO_GUEST_CART_BLOCKED_UNTIL
+    t0 = time.monotonic()
     v_sku = (variant_sku or "").strip()
-    if not v_sku or selling_price <= 0:
-        return None
-    if not proxies and time.time() < _AJIO_GUEST_CART_BLOCKED_UNTIL:
-        return None
+    credits_spent = 0
 
-    headers = {
-        "User-Agent": DESKTOP_UA,
+    def _ret(val: Optional[List[Dict[str, Any]]]) -> Any:
+        return (val, credits_spent) if return_meta else val
+
+    if not v_sku or selling_price <= 0:
+        return _ret(None)
+
+    base_headers = {
+        "User-Agent": MOBILE_UA,
         "Accept": "application/json, text/plain, */*",
         "Accept-Language": "en-IN,en;q=0.9",
         "Content-Type": "application/json",
@@ -1518,24 +1582,23 @@ async def verify_ajio_cart_coupons(
     }
     ck_hdr = _cookies_to_header(cookies or [])
     if ck_hdr:
-        headers["Cookie"] = ck_hdr
+        base_headers["Cookie"] = ck_hdr
 
+    create_urls = (
+        "https://www.ajio.com/api/cart/create",
+        "https://www.ajio.com/api/v2/ajio/users/anonymous/carts?fields=DEFAULT",
+    )
+
+    # Path A: Custom Proxy Pool (0 ScraperAPI credits)
     px_targets = [px for px in (proxies or [])[:2] if px]
-    targets: List[Optional[str]] = px_targets + [None]
-    for px in targets:
+    for px in px_targets:
         try:
-            client_kw: Dict[str, Any] = {"timeout": 3.5, "follow_redirects": True}
-            if px:
-                client_kw["proxy"] = px
-            async with httpx.AsyncClient(**client_kw) as c:
-                # Step 1: Create anonymous guest cart
+            async with httpx.AsyncClient(timeout=3.5, follow_redirects=True, proxy=px) as c:
+                hdrs = dict(base_headers)
                 cart_id = ""
-                for create_url in (
-                    "https://www.ajio.com/api/cart/create",
-                    "https://www.ajio.com/api/v2/ajio/users/anonymous/carts?fields=DEFAULT",
-                ):
+                for create_url in create_urls:
                     try:
-                        r1 = await c.post(create_url, headers=headers, json={})
+                        r1 = await c.post(create_url, headers=hdrs, json={})
                         if r1.status_code in (200, 201) and "access denied" not in (r1.text or "")[:400].lower():
                             j1 = r1.json()
                             if isinstance(j1, dict):
@@ -1547,7 +1610,6 @@ async def verify_ajio_cart_coupons(
                 if not cart_id:
                     continue
 
-                # Step 2: Add variant SKU (qty=1) to guest cart
                 added = False
                 for add_url, payload in (
                     (f"https://www.ajio.com/api/cart/{cart_id}/product/{v_sku}/add", {"quantity": 1}),
@@ -1557,7 +1619,7 @@ async def verify_ajio_cart_coupons(
                     ),
                 ):
                     try:
-                        r2 = await c.post(add_url, headers=headers, json=payload)
+                        r2 = await c.post(add_url, headers=hdrs, json=payload)
                         if r2.status_code in (200, 201) and "access denied" not in (r2.text or "")[:400].lower():
                             added = True
                             break
@@ -1566,26 +1628,200 @@ async def verify_ajio_cart_coupons(
                 if not added:
                     continue
 
-                # Step 3: Fetch live guest cart vouchers
                 for v_url in (
                     f"https://www.ajio.com/api/cart/{cart_id}/vouchers",
                     f"https://www.ajio.com/api/v2/ajio/users/anonymous/carts/{cart_id}/vouchers",
                     f"https://www.ajio.com/api/cart/{cart_id}",
                 ):
                     try:
-                        r3 = await c.get(v_url, headers=headers)
+                        r3 = await c.get(v_url, headers=hdrs)
                         if r3.status_code == 200 and "access denied" not in (r3.text or "")[:400].lower():
                             j3 = r3.json()
                             if isinstance(j3, dict):
                                 parsed_v = _parse_ajio_cart_vouchers_payload(j3, selling_price)
                                 if parsed_v:
-                                    return parsed_v
+                                    logger.info(
+                                        "[PERF] AJIO_CART_VERIFY sku=%s via=proxy status=OK vouchers=%d credits=0 ms=%d",
+                                        v_sku, len(parsed_v), int((time.monotonic() - t0) * 1000),
+                                    )
+                                    return _ret(parsed_v)
                     except Exception:
                         continue
         except Exception:
             continue
-    return None
 
+    # Path B: ScraperAPI Sticky-Session Mobile Routing (pins all 3 cart calls to the same Indian mobile IP)
+    now_ts = time.time()
+    sapi_list = [
+        k for k in (scraperapi_keys or [])
+        if k and _KEY_LAST_REMAINING.get(k, 1) > 0 and _KEY_COOLDOWN.get(k, 0) <= now_ts
+    ]
+    if sapi_list:
+        skey = sapi_list[0]
+        session_num = str(random.randint(100000, 999999))
+        base_p = {
+            "api_key": skey,
+            "country_code": "in",
+            "device_type": "mobile",
+            "session_number": session_num,
+            "keep_headers": "true",
+        }
+        hdrs = dict(base_headers)
+        client = _get_http_client()
+        cart_id = ""
+        fail_reason = "no_cart_id"
+        try:
+            # Step 1: Create guest cart
+            for create_url in create_urls:
+                p1 = {**base_p, "url": create_url}
+                r1 = await client.post("https://api.scraperapi.com", params=p1, headers=hdrs, json={}, timeout=4.0)
+                if r1.status_code in (401, 403):
+                    fail_reason = f"sapi_http_{r1.status_code}"
+                    break
+                if r1.status_code in (200, 201):
+                    credits_spent += _estimate_sapi_credits(p1, r1.headers)
+                    txt1 = (r1.text or "")[:400].lower()
+                    if "access denied" in txt1 or "errors.edgesuite.net" in txt1:
+                        fail_reason = "akamai_create_denied"
+                        break
+                    merged_ck = _merge_set_cookies(hdrs.get("Cookie", ""), r1.headers)
+                    if merged_ck:
+                        hdrs["Cookie"] = merged_ck
+                    try:
+                        j1 = r1.json()
+                        if isinstance(j1, dict):
+                            cart_id = str(j1.get("guid") or j1.get("code") or j1.get("cartId") or "").strip()
+                            if cart_id:
+                                break
+                    except Exception:
+                        pass
+                else:
+                    fail_reason = f"create_http_{r1.status_code}"
+
+            # Step 2: Add variant SKU (qty=1)
+            added = False
+            if cart_id:
+                for add_url, payload in (
+                    (f"https://www.ajio.com/api/cart/{cart_id}/product/{v_sku}/add", {"quantity": 1}),
+                    (
+                        f"https://www.ajio.com/api/v2/ajio/users/anonymous/carts/{cart_id}/entries",
+                        {"product": {"code": v_sku}, "quantity": 1},
+                    ),
+                ):
+                    p2 = {**base_p, "url": add_url}
+                    r2 = await client.post("https://api.scraperapi.com", params=p2, headers=hdrs, json=payload, timeout=4.0)
+                    if r2.status_code in (401, 403):
+                        fail_reason = f"add_sapi_http_{r2.status_code}"
+                        break
+                    if r2.status_code in (200, 201):
+                        credits_spent += _estimate_sapi_credits(p2, r2.headers)
+                        txt2 = (r2.text or "")[:400].lower()
+                        if "access denied" in txt2 or "errors.edgesuite.net" in txt2:
+                            fail_reason = "akamai_add_denied"
+                            break
+                        merged_ck = _merge_set_cookies(hdrs.get("Cookie", ""), r2.headers)
+                        if merged_ck:
+                            hdrs["Cookie"] = merged_ck
+                        added = True
+                        break
+                    else:
+                        fail_reason = f"add_http_{r2.status_code}"
+
+            # Step 3: Fetch live guest cart vouchers
+            if cart_id and added:
+                for v_url in (
+                    f"https://www.ajio.com/api/cart/{cart_id}/vouchers",
+                    f"https://www.ajio.com/api/v2/ajio/users/anonymous/carts/{cart_id}/vouchers",
+                    f"https://www.ajio.com/api/cart/{cart_id}",
+                ):
+                    p3 = {**base_p, "url": v_url}
+                    r3 = await client.get("https://api.scraperapi.com", params=p3, headers=hdrs, timeout=4.0)
+                    if r3.status_code in (401, 403):
+                        fail_reason = f"vouchers_sapi_http_{r3.status_code}"
+                        break
+                    if r3.status_code == 200:
+                        credits_spent += _estimate_sapi_credits(p3, r3.headers)
+                        txt3 = (r3.text or "")[:400].lower()
+                        if "access denied" in txt3 or "errors.edgesuite.net" in txt3:
+                            fail_reason = "akamai_vouchers_denied"
+                            break
+                        try:
+                            j3 = r3.json()
+                            if isinstance(j3, dict):
+                                parsed_v = _parse_ajio_cart_vouchers_payload(j3, selling_price)
+                                if parsed_v:
+                                    logger.info(
+                                        "[PERF] AJIO_CART_VERIFY sku=%s via=scraperapi_sticky status=OK vouchers=%d credits=%d ms=%d",
+                                        v_sku, len(parsed_v), credits_spent, int((time.monotonic() - t0) * 1000),
+                                    )
+                                    return _ret(parsed_v)
+                        except Exception:
+                            pass
+                    else:
+                        fail_reason = f"vouchers_http_{r3.status_code}"
+        except Exception as exc:
+            fail_reason = f"exc:{type(exc).__name__}"
+
+        logger.info(
+            "[PERF] AJIO_CART_VERIFY sku=%s via=scraperapi_sticky status=FALLBACK reason=%s credits=%d ms=%d",
+            v_sku, fail_reason, credits_spent, int((time.monotonic() - t0) * 1000),
+        )
+        return _ret(None)
+
+    # Path C: Direct fallback only when no proxies and no ScraperAPI keys are configured
+    if time.time() < _AJIO_GUEST_CART_BLOCKED_UNTIL:
+        return _ret(None)
+    try:
+        async with httpx.AsyncClient(timeout=3.5, follow_redirects=True) as c:
+            cart_id = ""
+            for create_url in create_urls:
+                try:
+                    r1 = await c.post(create_url, headers=base_headers, json={})
+                    if r1.status_code in (200, 201) and "access denied" not in (r1.text or "")[:400].lower():
+                        j1 = r1.json()
+                        if isinstance(j1, dict):
+                            cart_id = str(j1.get("guid") or j1.get("code") or j1.get("cartId") or "").strip()
+                            if cart_id:
+                                break
+                except Exception:
+                    continue
+            if not cart_id:
+                _AJIO_GUEST_CART_BLOCKED_UNTIL = time.time() + 600
+                return _ret(None)
+            added = False
+            for add_url, payload in (
+                (f"https://www.ajio.com/api/cart/{cart_id}/product/{v_sku}/add", {"quantity": 1}),
+                (
+                    f"https://www.ajio.com/api/v2/ajio/users/anonymous/carts/{cart_id}/entries",
+                    {"product": {"code": v_sku}, "quantity": 1},
+                ),
+            ):
+                try:
+                    r2 = await c.post(add_url, headers=base_headers, json=payload)
+                    if r2.status_code in (200, 201) and "access denied" not in (r2.text or "")[:400].lower():
+                        added = True
+                        break
+                except Exception:
+                    continue
+            if added:
+                for v_url in (
+                    f"https://www.ajio.com/api/cart/{cart_id}/vouchers",
+                    f"https://www.ajio.com/api/v2/ajio/users/anonymous/carts/{cart_id}/vouchers",
+                    f"https://www.ajio.com/api/cart/{cart_id}",
+                ):
+                    try:
+                        r3 = await c.get(v_url, headers=base_headers)
+                        if r3.status_code == 200 and "access denied" not in (r3.text or "")[:400].lower():
+                            j3 = r3.json()
+                            if isinstance(j3, dict):
+                                parsed_v = _parse_ajio_cart_vouchers_payload(j3, selling_price)
+                                if parsed_v:
+                                    return _ret(parsed_v)
+                    except Exception:
+                        continue
+    except Exception:
+        pass
+    return _ret(None)
 
 def _merge_cart_coupons(pdp_coupons: List[Dict[str, Any]], cart_coupons: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Merges live Cart-verified vouchers over PDP coupons (cart truth wins on eligibility & savings)."""
@@ -1637,12 +1873,21 @@ async def fetch_ajio_product(
             res["visited_url"] = f"https://www.ajio.com/api/p/{sku}"
             res["api_key_masked"] = f"Proxy {mask_proxy_label(px)}"
             res["fetch_method"] = "proxy_pool"
-            if verify_cart and proxy_pool and res.get("first_in_stock_variant_sku"):
+            if verify_cart and res.get("first_in_stock_variant_sku"):
                 try:
-                    cv = await asyncio.wait_for(
-                        verify_ajio_cart_coupons(res["first_in_stock_variant_sku"], int(res["current_price"]), proxies=proxy_pool, cookies=cookies),
-                        timeout=3.0,
+                    cv, c_cr = await asyncio.wait_for(
+                        verify_ajio_cart_coupons(
+                            res["first_in_stock_variant_sku"],
+                            int(res["current_price"]),
+                            proxies=proxy_pool,
+                            cookies=cookies,
+                            scraperapi_keys=key_list,
+                            return_meta=True,
+                        ),
+                        timeout=11.0,
                     )
+                    if c_cr:
+                        res["credits_used"] = int(res.get("credits_used") or 0) + int(c_cr)
                     if cv:
                         res["coupons"] = _merge_cart_coupons(res.get("coupons") or [], cv)
                         res["cart_verified"] = True
@@ -1684,17 +1929,31 @@ async def fetch_ajio_product(
                     asyncio.create_task(_bg_reconcile_ajio())
                 except Exception:
                     pass
-            if verify_cart and proxy_pool and res.get("first_in_stock_variant_sku"):
+            if verify_cart and res.get("first_in_stock_variant_sku"):
                 try:
-                    cv = await asyncio.wait_for(
-                        verify_ajio_cart_coupons(res["first_in_stock_variant_sku"], int(res["current_price"]), proxies=proxy_pool, cookies=cookies),
-                        timeout=3.0,
+                    cv, c_cr = await asyncio.wait_for(
+                        verify_ajio_cart_coupons(
+                            res["first_in_stock_variant_sku"],
+                            int(res["current_price"]),
+                            proxies=proxy_pool,
+                            cookies=cookies,
+                            scraperapi_keys=[raw_k] + [k for k in key_list if k != raw_k],
+                            return_meta=True,
+                        ),
+                        timeout=11.0,
                     )
+                    if c_cr:
+                        res["credits_used"] = int(res.get("credits_used") or 0) + int(c_cr)
+                        if _KEY_LAST_REMAINING.get(raw_k) is not None:
+                            _new_rem = max(0, int(_KEY_LAST_REMAINING[raw_k]) - int(c_cr))
+                            _KEY_LAST_REMAINING[raw_k] = _new_rem
+                            res["credits_remaining"] = _new_rem
                     if cv:
                         res["coupons"] = _merge_cart_coupons(res.get("coupons") or [], cv)
                         res["cart_verified"] = True
                 except Exception:
                     pass
+            res["duration_sec"] = round(time.time() - t0, 1)
             return res
         sapi_err = err
 
@@ -1705,12 +1964,21 @@ async def fetch_ajio_product(
         res["visited_url"] = f"https://www.ajio.com/api/p/{sku}"
         res["api_key_masked"] = "Direct"
         res["fetch_method"] = "ajio_direct_json"
-        if verify_cart and proxy_pool and res.get("first_in_stock_variant_sku"):
+        if verify_cart and res.get("first_in_stock_variant_sku"):
             try:
-                cv = await asyncio.wait_for(
-                    verify_ajio_cart_coupons(res["first_in_stock_variant_sku"], int(res["current_price"]), proxies=proxy_pool, cookies=cookies),
-                    timeout=3.0,
+                cv, c_cr = await asyncio.wait_for(
+                    verify_ajio_cart_coupons(
+                        res["first_in_stock_variant_sku"],
+                        int(res["current_price"]),
+                        proxies=proxy_pool,
+                        cookies=cookies,
+                        scraperapi_keys=key_list,
+                        return_meta=True,
+                    ),
+                    timeout=11.0,
                 )
+                if c_cr:
+                    res["credits_used"] = int(res.get("credits_used") or 0) + int(c_cr)
                 if cv:
                     res["coupons"] = _merge_cart_coupons(res.get("coupons") or [], cv)
                     res["cart_verified"] = True
@@ -1721,7 +1989,7 @@ async def fetch_ajio_product(
 
     detail = f" ({sapi_err})" if sapi_err else ""
     raise RuntimeError(
-        f"Ajio live fetch failed{detail}. ⚙️ Settings mein ScraperAPI Keys aur credits check karein."
+        f"Ajio live fetch failed{detail}. Please check ScraperAPI keys and credits in Settings."
     )
 
 

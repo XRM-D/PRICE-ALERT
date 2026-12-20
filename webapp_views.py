@@ -1,4 +1,4 @@
-# DMRX ALERT | webapp_views.py | v71 · 19 Dec 2026 · 09:06 AM IST
+# DMRX ALERT | webapp_views.py | v75 · 20 Dec 2026 · 06:26 PM IST
 """
 DMRX ALERT — Zero-OOM Dark-Mode Telegram Mini-App Views (Pure Stdlib)
 Serves:
@@ -2571,6 +2571,10 @@ function drawChart() {{
   updateTip(visPts[visPts.length - 1]);
 }}
 
+function fmtScrubLbl(tsSec) {{
+  const ms = Number(tsSec) < 1e12 ? Number(tsSec) * 1000 : Number(tsSec);
+  return new Date(ms).toLocaleString("en-IN", {{ timeZone: "Asia/Kolkata", day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", hour12: true }});
+}}
 function scrubAt(clientX) {{
   if (!visPts.length) return;
   const svg = document.getElementById("chartSvg");
@@ -2579,19 +2583,43 @@ function scrubAt(clientX) {{
   const plotW = Math.max(1, rect.width * ((W - PL - PR) / W));
   const rel = Math.max(0, Math.min(1, (clientX - plotLeft) / plotW));
   const want = lastT0 + rel * lastSpan;
-  let idx = 0;
-  for (let i = 1; i < visPts.length; i++) {{
-    if (Math.abs(visPts[i].t - want) < Math.abs(visPts[idx].t - want)) idx = i;
-  }}
-  const p = visPts[idx];
   const sl = document.getElementById("scrubLine");
   const sd = document.getElementById("scrubDot");
-  if (sl && sd) {{
-    const cx = lastXAt(p.t).toFixed(1), cy = lastYAt(p.sp).toFixed(1);
-    sl.setAttribute("x1", cx); sl.setAttribute("x2", cx); sl.setAttribute("visibility", "visible");
-    sd.setAttribute("cx", cx); sd.setAttribute("cy", cy); sd.setAttribute("visibility", "visible");
+  if (visPts.length === 1) {{
+    const p = visPts[0];
+    if (sl && sd) {{
+      const cx = lastXAt(p.t).toFixed(1), cy = lastYAt(p.sp).toFixed(1);
+      sl.setAttribute("x1", cx); sl.setAttribute("x2", cx); sl.setAttribute("visibility", "visible");
+      sd.setAttribute("cx", cx); sd.setAttribute("cy", cy); sd.setAttribute("visibility", "visible");
+    }}
+    updateTip(p);
+    return;
   }}
-  updateTip(p);
+  let seg = visPts.length - 2;
+  for (let i = 0; i < visPts.length - 1; i++) {{
+    if (want <= visPts[i + 1].t) {{ seg = i; break; }}
+  }}
+  const p0 = visPts[seg], p1 = visPts[seg + 1];
+  const x0 = lastXAt(p0.t), x1 = lastXAt(p1.t);
+  const targetX = lastXAt(want);
+  let cx, cy, dispPt;
+  if (Math.abs(targetX - x0) <= 2.5) {{
+    cx = x0; cy = lastYAt(p0.sp); dispPt = p0;
+  }} else if (Math.abs(targetX - x1) <= 2.5) {{
+    cx = x1; cy = lastYAt(p1.sp); dispPt = p1;
+  }} else {{
+    const dt = Math.max(0.0001, p1.t - p0.t);
+    const frac = Math.max(0, Math.min(1, (want - p0.t) / dt));
+    cx = x0 + frac * (x1 - x0);
+    cy = lastYAt(p0.sp) + frac * (lastYAt(p1.sp) - lastYAt(p0.sp));
+    const spInterp = Math.round(p0.sp + frac * (p1.sp - p0.sp));
+    dispPt = {{ sp: spInterp, fp: 0, cc: "", lbl: fmtScrubLbl(want) }};
+  }}
+  if (sl && sd) {{
+    sl.setAttribute("x1", cx.toFixed(1)); sl.setAttribute("x2", cx.toFixed(1)); sl.setAttribute("visibility", "visible");
+    sd.setAttribute("cx", cx.toFixed(1)); sd.setAttribute("cy", cy.toFixed(1)); sd.setAttribute("visibility", "visible");
+  }}
+  updateTip(dispPt);
 }}
 
 function updateTip(p) {{

@@ -1,4 +1,4 @@
-# DMRX ALERT | webapp_app.py | v71 · 19 Dec 2026 · 09:06 AM IST
+# DMRX ALERT | webapp_app.py | v75 · 20 Dec 2026 · 06:26 PM IST
 """DMRX ALERT — Full-Feature Telegram Mini App (/app).
 
 Complete bot control inside Telegram WebView (all user & admin features):
@@ -181,7 +181,27 @@ def _deal_score(price: int, mrp: int, avg_p: int, low_p: int, hike: bool, oos: b
 
 
 def _calc_coupon_savings(c: dict, price: int) -> tuple:
-    """Compute exact rupee savings + status note for a coupon dict given selling price."""
+    """Compute exact rupee savings + eligibility note using scraper.evaluate_coupon (100% consistent with Order Bill)."""
+    try:
+        from scraper import evaluate_coupon as _ev_cpn
+        ev = _ev_cpn(int(price or 0), c)
+        if ev.get("is_free_deliv"):
+            if ev.get("eligible"):
+                return 0, "Free Delivery"
+            mp = int(ev.get("min_purchase") or 0)
+            return 0, (f"Min order ₹{mp:,}" if mp > 0 else "Not eligible")
+        if not ev.get("eligible"):
+            mp = int(ev.get("min_purchase") or 0)
+            sf = int(ev.get("shortfall") or 0)
+            if mp > 0:
+                return 0, f"Min order ₹{mp:,}" + (f" (add ₹{sf:,} more)" if sf > 0 else "")
+            mq = int(ev.get("min_qty") or 1)
+            if mq > 1:
+                return 0, f"Min {mq} items"
+            return 0, "Not applicable"
+        return int(ev.get("savings") or 0), ""
+    except Exception:
+        pass
     desc = str(c.get("description") or c.get("label") or "").strip()
     code = str(c.get("code") or "").strip().upper()
     sav = int(c.get("savings") or c.get("discount_amount") or c.get("discount") or 0)
@@ -658,7 +678,7 @@ def _admin_payload(db) -> dict:
             "loot_channel_id": get_setting_str(db, "loot_channel_id", ""),
             "loot_min_discount": get_setting_int(db, "loot_min_discount", 60),
             "fee_delivery": get_setting_int(db, "delivery_fee", 99),
-            "fee_free_min": get_setting_int(db, "free_delivery_min", 799),
+            "fee_free_min": get_setting_int(db, "free_delivery_min", 999),
             "fee_platform": get_setting_int(db, "platform_fee", 23),
         },
         "keys": key_rows,
@@ -923,11 +943,22 @@ def _build_product_analytics_json(db, pid: int, alert_id: int = 0, scope: str = 
         s,
     ))
 
+    _tracked_sec = max(0.0, float(d.get("tracked_sec") or 0.0))
+    _started_lbl = str(d.get("started_str") or "")
     sz_cards = []
     for s in all_sz[:12]:
         wins = d["sz_intervals"].get(s) or []
         is_live_s = bool(d["sz_live"].get(s, False))
-        cur_status = f"Live ({_dur(wins[-1]['dur'])})" if (is_live_s and wins) else ("Live" if is_live_s else (f"OOS ({_dur(max(0.0, (d['tail_end_dt'] - wins[-1]['end']).total_seconds()))})" if wins else "OOS"))
+        live_sec_s = max(0.0, float(d["sz_total_sec"].get(s, 0.0)))
+        oos_total_sec_s = max(0.0, _tracked_sec - live_sec_s)
+        if is_live_s and wins:
+            cur_status = f"Live ({_dur(wins[-1]['dur'])})"
+        elif is_live_s:
+            cur_status = "Live"
+        elif wins:
+            cur_status = f"OOS ({_dur(max(0.0, (d['tail_end_dt'] - wins[-1]['end']).total_seconds()))})"
+        else:
+            cur_status = f"OOS ({_dur(_tracked_sec)})" if _tracked_sec > 0 else "OOS"
         sz_cards.append({
             "size": s,
             "target": s.upper() in d["target_sizes_set"],
@@ -935,7 +966,9 @@ def _build_product_analytics_json(db, pid: int, alert_id: int = 0, scope: str = 
             "status": cur_status,
             "in_cnt": d["sz_restocks"].get(s, 0),
             "out_cnt": d["sz_removals"].get(s, 0),
-            "total": _dur(d["sz_total_sec"].get(s, 0.0)),
+            "total": _dur(live_sec_s),
+            "oos_total": _dur(oos_total_sec_s),
+            "never_in_since": _started_lbl if (not wins and not is_live_s and _started_lbl) else "",
             "wins": [
                 {
                     "start": _fmt_ist_rel(w["start"], now_ist) + (" (start)" if w.get("is_initial") else ""),
@@ -2387,11 +2420,15 @@ async function openDeal(pid, scrollToAnalytics = false) {
   S.histCache = S.histCache || {};
   S.anCache = S.anCache || {};
   const nowMs = Date.now();
+  S.histFreshAt = S.histFreshAt || {};
   const hc = S.histCache[pid];
   const ac = S.anCache[pid + ':' + S.detailAnScope];
-  S.detailHist = (hc && (nowMs - hc.t) < 60000) ? hc.d : null;
+  // Always show cached/old graph immediately while fresh graph loads in background
+  S.detailHist = hc ? hc.d : null;
   S.detailAn = (ac && (nowMs - ac.t) < 60000) ? ac.d : null;
   S.detailHistLoading = !S.detailHist;
+  const _needAutoFresh = (nowMs - (S.histFreshAt[pid] || 0)) > 90000;
+  S.detailHistSyncing = _needAutoFresh;
   S.detailAnLoading = !S.detailAn;
   const sh = document.getElementById('detailSheet');
   sh.classList.remove('hide');
@@ -2401,24 +2438,43 @@ async function openDeal(pid, scrollToAnalytics = false) {
   const al = (S.data.alerts || []).find(a => a.pid === pid);
   const aid = al ? al.id : 0;
 
-  if (S.detailHistLoading) {
-    const _pollHist = (attempt) => {
-      api('POST', 'product/history', { pid }).then(r => {
-        if (S.detailPid !== pid) return;
+  const _syncFreshHist = () => {
+    if (S.detailPid !== pid) return;
+    S.detailHistSyncing = true;
+    renderDetailSheet(false);
+    api('POST', 'product/history', { pid, force: true }).then(r => {
+      if (S.detailPid !== pid) return;
+      S.detailHistSyncing = false;
+      S.detailHistLoading = false;
+      if (r && (r.points || []).length) {
         S.detailHist = r;
-        S.detailHistLoading = false;
-        if (r && r.warming && attempt < 8) {
-          renderDetailSheet(false);
-          setTimeout(() => { if (S.detailPid === pid) _pollHist(attempt + 1); }, 3000);
-        } else {
-          S.histCache[pid] = { t: Date.now(), d: r };
-          renderDetailSheet(false);
-        }
-      }).catch(() => {
-        if (S.detailPid === pid) { S.detailHistLoading = false; renderDetailSheet(false); }
-      });
-    };
-    _pollHist(0);
+        S.histCache[pid] = { t: Date.now(), d: r };
+        S.histFreshAt[pid] = Date.now();
+      }
+      renderDetailSheet(false);
+    }).catch(() => {
+      if (S.detailPid === pid) { S.detailHistSyncing = false; S.detailHistLoading = false; renderDetailSheet(false); }
+    });
+  };
+
+  if (S.detailHistLoading) {
+    // Step 1: Fast-load saved/cached graph so user sees old graph immediately
+    api('POST', 'product/history', { pid }).then(r => {
+      if (S.detailPid !== pid) return;
+      S.detailHist = r;
+      S.detailHistLoading = false;
+      if (r && (r.points || []).length) S.histCache[pid] = { t: Date.now(), d: r };
+      renderDetailSheet(false);
+      // Step 2: Auto-fetch latest graph in background and seamlessly swap in
+      if (_needAutoFresh) _syncFreshHist();
+    }).catch(() => {
+      if (S.detailPid === pid) {
+        if (_needAutoFresh) _syncFreshHist();
+        else { S.detailHistLoading = false; S.detailHistSyncing = false; renderDetailSheet(false); }
+      }
+    });
+  } else if (_needAutoFresh) {
+    _syncFreshHist();
   }
   if (S.detailAnLoading) {
     api('POST', 'product/analytics', { pid, aid, scope: S.detailAnScope }).then(r => {
@@ -2648,18 +2704,47 @@ function buildInlineChart(pts) {
 
 function bindChartScrub() {
   const box = document.getElementById('chartBox');
+  const svg = box ? box.querySelector('svg') : null;
   const tip = document.getElementById('chartTip');
   const sLine = document.getElementById('scrubLine');
   const sDot = document.getElementById('scrubDot');
   if (!box || !tip || !_chartCoords.length) return;
+  box.style.touchAction = 'pan-y';
+  const toMs = (t) => (Number(t) < 1e12 ? Number(t) * 1000 : Number(t));
   const upd = (clientX) => {
-    const r = box.getBoundingClientRect();
+    const r = (svg || box).getBoundingClientRect();
     const pct = Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width)));
-    const idx = Math.min(_chartCoords.length - 1, Math.round(pct * (_chartCoords.length - 1)));
-    const pt = _chartCoords[idx];
-    tip.textContent = `${inr(pt.sp)} · ${fmtPtDate(pt.t)}`;
-    if (sLine) { sLine.setAttribute('x1', pt.x.toFixed(1)); sLine.setAttribute('x2', pt.x.toFixed(1)); }
-    if (sDot) { sDot.setAttribute('cx', pt.x.toFixed(1)); sDot.setAttribute('cy', pt.y.toFixed(1)); }
+    const first = _chartCoords[0];
+    const last = _chartCoords[_chartCoords.length - 1];
+    if (_chartCoords.length === 1) {
+      tip.textContent = `${inr(first.sp)} · ${fmtPtDate(first.t)}`;
+      if (sLine) { sLine.setAttribute('x1', first.x.toFixed(1)); sLine.setAttribute('x2', first.x.toFixed(1)); }
+      if (sDot) { sDot.setAttribute('cx', first.x.toFixed(1)); sDot.setAttribute('cy', first.y.toFixed(1)); }
+      return;
+    }
+    const targetX = first.x + pct * (last.x - first.x);
+    let segIdx = _chartCoords.length - 2;
+    for (let i = 0; i < _chartCoords.length - 1; i++) {
+      if (targetX <= _chartCoords[i + 1].x) { segIdx = i; break; }
+    }
+    const c0 = _chartCoords[segIdx];
+    const c1 = _chartCoords[segIdx + 1];
+    const dx = Math.max(0.0001, c1.x - c0.x);
+    let dotX, dotY, spVal, tsVal;
+    if (Math.abs(targetX - c0.x) <= 2.5) {
+      dotX = c0.x; dotY = c0.y; spVal = c0.sp; tsVal = toMs(c0.t);
+    } else if (Math.abs(targetX - c1.x) <= 2.5) {
+      dotX = c1.x; dotY = c1.y; spVal = c1.sp; tsVal = toMs(c1.t);
+    } else {
+      const frac = Math.max(0, Math.min(1, (targetX - c0.x) / dx));
+      dotX = c0.x + frac * (c1.x - c0.x);
+      dotY = c0.y + frac * (c1.y - c0.y);
+      spVal = Math.round(c0.sp + frac * (c1.sp - c0.sp));
+      tsVal = Math.round(toMs(c0.t) + frac * (toMs(c1.t) - toMs(c0.t)));
+    }
+    tip.textContent = `${inr(spVal)} · ${fmtPtDate(tsVal)}`;
+    if (sLine) { sLine.setAttribute('x1', dotX.toFixed(1)); sLine.setAttribute('x2', dotX.toFixed(1)); }
+    if (sDot) { sDot.setAttribute('cx', dotX.toFixed(1)); sDot.setAttribute('cy', dotY.toFixed(1)); }
   };
   box.onpointerdown = (e) => { upd(e.clientX); };
   box.onpointermove = (e) => { if (e.buttons > 0 || e.pointerType === 'mouse') upd(e.clientX); };
@@ -2669,24 +2754,31 @@ function bindChartScrub() {
 
 function calcCustomBill(p) {
   const sel = S.selCpn[p.id];
+  const cfg = (S.data && S.data.cfg) || {};
+  const baseDeliv = (p.store === 'ajio') ? Number(cfg.fee_delivery ?? 49) : Number(p.deliv || 0);
+  const freeMin = (p.store === 'ajio') ? Number(cfg.fee_free_min ?? 999) : 999999;
+  const price = Number(p.price || 0);
+  const organicDeliv = (baseDeliv <= 0 || price >= freeMin) ? 0 : baseDeliv;
   if (!sel) {
     return { code: p.coupon || '', sav: Number(p.coupon_sav || 0), deliv: Number(p.deliv || 0), pfee: Number(p.pfee || 0), pay: Number(p.pay || p.price || 0) };
   }
+  const pfee = Number(p.pfee || 0);
   if (sel === '__NONE__') {
-    const deliv = Number(p.deliv || 0), pfee = Number(p.pfee || 0);
-    return { code: '', sav: 0, deliv, pfee, pay: Number(p.price || 0) + deliv + pfee };
+    return { code: '', sav: 0, deliv: organicDeliv, pfee, pay: price + organicDeliv + pfee };
   }
   const c = (p.coupons || []).find(x => x.code === sel);
   if (!c) {
-    return { code: p.coupon || '', sav: Number(p.coupon_sav || 0), deliv: Number(p.deliv || 0), pfee: Number(p.pfee || 0), pay: Number(p.pay || p.price || 0) };
+    return { code: p.coupon || '', sav: Number(p.coupon_sav || 0), deliv: Number(p.deliv || 0), pfee, pay: Number(p.pay || p.price || 0) };
   }
-  const pfee = Number(p.pfee || 0);
   if (c.note === 'Free Delivery') {
-    return { code: c.code, sav: 0, deliv: 0, pfee, pay: Number(p.price || 0) + pfee, freeDeliv: true };
+    return { code: c.code, sav: 0, deliv: 0, pfee, pay: price + pfee, freeDeliv: true };
   }
   const sav = Number(c.sav || 0);
-  const deliv = Number(p.deliv || 0);
-  return { code: c.code, sav, deliv, pfee, pay: Math.max(0, Number(p.price || 0) - sav) + deliv + pfee };
+  const cCodeUp = String(c.code || '').toUpperCase();
+  const cDescLow = String(c.desc || '').toLowerCase();
+  const cFreeDeliv = (cCodeUp === 'NEW30' && price >= 499) || cDescLow.includes('free delivery') || cDescLow.includes('free shipping');
+  const deliv = cFreeDeliv ? 0 : organicDeliv;
+  return { code: c.code, sav, deliv, pfee, pay: Math.max(0, price - sav) + deliv + pfee };
 }
 
 function renderDetailSheet(resetScroll = false) {
@@ -2725,7 +2817,8 @@ function renderDetailSheet(resetScroll = false) {
             <span>${s.target ? '🎯 ' : ''}Size ${esc(s.size)} · ${s.live ? '🟢 LIVE' : '⛔ OOS'}</span>
             <span style="font-size:10.5px;color:var(--muted)">${s.in_cnt}× in · ${s.out_cnt}× out</span>
           </div>
-          <div class="tli-sub">Status: <b style="color:var(--text)">${esc(s.status || '')}</b> · Live total: <b style="color:var(--text)">${esc(s.total || '0m')}</b></div>
+          <div class="tli-sub">Status: <b style="color:var(--text)">${esc(s.status || '')}</b> · Live: <b style="color:var(--ok)">${esc(s.total || '0s')}</b> · OOS total: <b style="color:var(--err)">${esc(s.oos_total || '0s')}</b></div>
+          ${s.never_in_since ? `<div class="tli-sub">↳ Never in stock since ${esc(s.never_in_since)}</div>` : ''}
           ${(s.wins || []).slice(0, S.detailAnTab === 'sizes' ? 12 : 3).map(w => `
             <div class="tli-sub">↳ ${esc(w.start)} → ${esc(w.end)} (${esc(w.dur)})</div>
           `).join('')}
@@ -2843,7 +2936,7 @@ function renderDetailSheet(resetScroll = false) {
         <div class="chead">
           <span class="ctitle">📈 Price History</span>
           <div style="display:flex;align-items:center;gap:5px">
-            <span class="mpill">${S.detailHistLoading ? '⏳ Loading...' : ((h.warming ? '⏳ Syncing... · ' : '') + ptsAll.length + ' pts')}</span>
+            <span class="mpill">${S.detailHistLoading ? '⏳ Loading...' : (((h.warming || S.detailHistSyncing) ? '⏳ Syncing... · ' : '') + ptsAll.length + ' pts')}</span>
             <button class="btn sm" style="width:auto;padding:0 7px;min-height:24px;font-size:11px" data-act="refreshHist" data-pid="${p.id}" ${S.detailHistLoading ? 'disabled' : ''}>↻</button>
           </div>
         </div>
@@ -3363,7 +3456,7 @@ function viewAdmin() {
         <div class="chead"><span class="ctitle">Fees & Affiliate Config</span></div>
         <div class="brow c3">
           <div><span class="lbl">Delivery ₹</span><input class="inp" id="cfgDeliv" type="number" value="${esc(cfg.fee_delivery ?? 99)}"></div>
-          <div><span class="lbl">Free Min ₹</span><input class="inp" id="cfgFreeMin" type="number" value="${esc(cfg.fee_free_min ?? 799)}"></div>
+          <div><span class="lbl">Free Min ₹</span><input class="inp" id="cfgFreeMin" type="number" value="${esc(cfg.fee_free_min ?? 999)}"></div>
           <div><span class="lbl">Platform ₹</span><input class="inp" id="cfgPlatFee" type="number" value="${esc(cfg.fee_platform ?? 23)}"></div>
         </div>
         <div class="brow c2">
@@ -4137,7 +4230,7 @@ document.addEventListener('click', async (e) => {
       const numVal = (id, fb) => { const v = (document.getElementById(id)?.value ?? '').trim(); return v === '' ? fb : Number(v); };
       await api('POST', 'admin/config', {
         fee_delivery: numVal('cfgDeliv', 99),
-        fee_free_min: numVal('cfgFreeMin', 799),
+        fee_free_min: numVal('cfgFreeMin', 999),
         fee_platform: numVal('cfgPlatFee', 23),
         aff_amazon_tag: (document.getElementById('cfgAmzTag')?.value || '').trim(),
         aff_flipkart_id: (document.getElementById('cfgFkId')?.value || '').trim()
