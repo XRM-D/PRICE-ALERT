@@ -1,4 +1,4 @@
-# DMRX ALERT | bot.py | v76 · 20 Dec 2026 · 07:05 PM IST
+# DMRX ALERT | bot.py | v77 · 20 Dec 2026 · 08:08 PM IST
 import asyncio
 import time
 import csv
@@ -3946,13 +3946,11 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
     colors = json.loads(getattr(p, "colors_json", "[]") or "[]")
     col_name = getattr(p, "color", "") or ""
     ajio_code = _extract_ajio_code(getattr(p, "url", ""), getattr(p, "sku", "")) if eff_plat == "ajio" else ""
+    code_block = f"<blockquote>🏷️ <code>{html.escape(ajio_code)}</code></blockquote>\n\n" if ajio_code else ""
     col_line = ""
     if col_name or len(colors) > 1:
         extra_c = f" · {len(colors)} Colours" if len(colors) > 1 else ""
-        code_part = f" · 🏷️ <code>{html.escape(ajio_code)}</code>" if ajio_code else ""
-        col_line = f"<b>🎨 {html.escape(col_name or 'Default')}{extra_c}</b>{code_part}\n"
-    elif ajio_code:
-        col_line = f"🏷️ <code>{html.escape(ajio_code)}</code>\n"
+        col_line = f"<b>🎨 {html.escape(col_name or 'Default')}{extra_c}</b>\n"
 
     # 1) SOLD OUT CARD (Option 3 · Full Bold 3D)
     if is_oos:
@@ -3977,6 +3975,7 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
         return (
             f"<b>{pm['icon']} {html.escape(p.brand.upper())} · {html.escape(pm['name'])}</b>\n"
             f"<b>{html.escape(title_clean)}</b>\n\n"
+            f"{code_block}"
             f"{col_line}"
             f"{price_line}\n\n"
             f"<blockquote>" + "\n".join(oos_body) + f"</blockquote>\n\n"
@@ -4073,6 +4072,7 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
     return (
         f"<b>{pm['icon']} {pm['badge']}</b>\n\n"
         f"<b>{html.escape(full_title)}</b>\n\n"
+        f"{code_block}"
         f"{col_part}"
         f"{price_hdr}\n\n"
         f"{size_line}\n\n"
