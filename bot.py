@@ -1,4 +1,4 @@
-# DMRX ALERT | bot.py | v75 · 20 Dec 2026 · 06:26 PM IST
+# DMRX ALERT | bot.py | v76 · 20 Dec 2026 · 07:05 PM IST
 import asyncio
 import time
 import csv
@@ -167,8 +167,22 @@ def _build_dashboard_url(chat_id: int) -> Optional[str]:
     return f"{WEBAPP_BASE_URL}/dashboard?{urlencode({'cid': chat_id, 'sig': sig})}"
 
 
-def _build_app_url() -> Optional[str]:
-    return f"{WEBAPP_BASE_URL}/app" if WEBAPP_BASE_URL.startswith("https://") else None
+def _build_app_url(pid: Optional[int] = None) -> Optional[str]:
+    if not WEBAPP_BASE_URL.startswith("https://"):
+        return None
+    if pid:
+        return f"{WEBAPP_BASE_URL}/app?{urlencode({'pid': int(pid)})}"
+    return f"{WEBAPP_BASE_URL}/app"
+
+
+def _extract_ajio_code(url: str = "", sku: str = "") -> str:
+    m = re.search(r"/p/([A-Za-z0-9_-]+)", str(url or ""))
+    if m:
+        return m.group(1).strip().lower()
+    s = str(sku or "").strip().lower()
+    if re.fullmatch(r"[4-7]\d{8,11}_[a-z0-9-]+", s):
+        return s
+    return ""
 
 
 # ==================== SMART ALERT, QUIET HOURS, CIRCUIT BREAKER & AFFILIATE HELPERS ====================
@@ -3931,10 +3945,14 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
     title_clean = _clean_display_title(p.brand, p.title, max_len=65)
     colors = json.loads(getattr(p, "colors_json", "[]") or "[]")
     col_name = getattr(p, "color", "") or ""
+    ajio_code = _extract_ajio_code(getattr(p, "url", ""), getattr(p, "sku", "")) if eff_plat == "ajio" else ""
     col_line = ""
     if col_name or len(colors) > 1:
         extra_c = f" · {len(colors)} Colours" if len(colors) > 1 else ""
-        col_line = f"<b>🎨 {html.escape(col_name or 'Default')}{extra_c}</b>\n"
+        code_part = f" · 🏷️ <code>{html.escape(ajio_code)}</code>" if ajio_code else ""
+        col_line = f"<b>🎨 {html.escape(col_name or 'Default')}{extra_c}</b>{code_part}\n"
+    elif ajio_code:
+        col_line = f"🏷️ <code>{html.escape(ajio_code)}</code>\n"
 
     # 1) SOLD OUT CARD (Option 3 · Full Bold 3D)
     if is_oos:
@@ -4080,6 +4098,7 @@ def product_keyboard(p: Product, active_alert: Optional[Alert] = None, coupon_co
     rm_lbl = "🔕 Stop & Remove" if active_alert else "🗑️ Remove"
     buy_url = _wrap_affiliate_url(p.url, eff_plat)
     hist_url = _build_history_url(p.id)
+    web_prod_url = _build_app_url(p.id)
     if is_oos:
         al_btn = (
             styled_btn(f"✅ Active ({active_alert.check_interval_min or 5}m) · Edit", callback_data=f"al_mg:{active_alert.id}", style="success")
@@ -4087,6 +4106,8 @@ def product_keyboard(p: Product, active_alert: Optional[Alert] = None, coupon_co
             else styled_btn("🔔 Notify Back in Stock", callback_data=f"al_start:{p.id}", style="success")
         )
         rows = [[al_btn]]
+        if web_prod_url:
+            rows.append([styled_btn("🖥 Open in Web", web_app_url=web_prod_url, style="primary")])
         if hist_url:
             rows.append([
                 styled_btn("📈 Price History", web_app_url=hist_url, style="primary"),
@@ -4110,6 +4131,8 @@ def product_keyboard(p: Product, active_alert: Optional[Alert] = None, coupon_co
     )
     buy_btn = styled_btn(f"Buy on {pm['name']}" if lid else f"🛒 Buy on {pm['name']}", url=buy_url, style="success", icon_custom_emoji_id=lid)
     rows = [[buy_btn, styled_btn("📈 Chart", web_app_url=hist_url, style="primary")]] if hist_url else [[buy_btn]]
+    if web_prod_url:
+        rows.append([styled_btn("🖥 Open in Web", web_app_url=web_prod_url, style="primary")])
 
     mid_row = []
     if has_coupons:
@@ -7252,7 +7275,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, _overr
     urls = extract_all_supported_urls(text + (" " + " ".join(_ent_urls) if _ent_urls else ""))
     # Support Reliance / Ajio store-tag ART numbers (e.g. 443118128009, 443126332002, ART: 443118128009, 443118128_stone)
     if not urls:
-        _art_raw = re.findall(r"(?:ART\s*[:#-]?\s*)?\b([4-7]\d{8}(?:\d{3})?(?:_[a-zA-Z0-9]+)?)\b", text or "", flags=re.I)
+        _art_raw = re.findall(r"(?:ART\s*[:#-]?\s*)?\b([4-7]\d{8}(?:\d{3})?(?:_[a-zA-Z0-9-]+)?)\b", text or "", flags=re.I)
         _art_codes = []
         for _ac in _art_raw:
             _ac_l = _ac.strip()

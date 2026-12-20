@@ -1,4 +1,4 @@
-# DMRX ALERT | webapp_app.py | v75 · 20 Dec 2026 · 06:26 PM IST
+# DMRX ALERT | webapp_app.py | v76 · 20 Dec 2026 · 07:05 PM IST
 """DMRX ALERT — Full-Feature Telegram Mini App (/app).
 
 Complete bot control inside Telegram WebView (all user & admin features):
@@ -351,7 +351,7 @@ def _product(p, db, hist_url, buy_url, pf_cache=None, spd_map=None):
         "checked_stale": checked_stale,
         "checked_epoch": checked_epoch,
         "url": p.url or "",
-        "sku": p.sku or "",
+        "sku": (lambda _u, _s, _pl: (re.search(r"/p/([A-Za-z0-9_-]+)", _u).group(1).lower() if (_pl == "ajio" and re.search(r"/p/([A-Za-z0-9_-]+)", _u)) else _s))(p.url or "", p.sku or "", (p.platform or "ajio").lower()),
         "ath": int(getattr(p, "all_time_high", 0) or 0),
         "store": (p.platform or "ajio").lower(),
         "brand": p.brand or "",
@@ -1540,75 +1540,159 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                                     pass
                 except Exception:
                     pass
+                # Direct Ajio product URL or full product code (<digits>_<color>) detection
+                _direct_code = ""
+                _direct_url = ""
+                _m_url_q = re.search(r"ajio\.com/(?:[^/\s]+/)*p/([A-Za-z0-9_-]+)", q_str, re.I)
+                _m_code_q = re.fullmatch(r"(?:ART\s*[:#-]?\s*)?([4-7]\d{8,11}_[a-zA-Z0-9-]+)", q_str, re.I)
+                if _m_url_q:
+                    _direct_code = _m_url_q.group(1).strip().lower()
+                    _direct_url = q_str.split("?")[0].strip() if q_str.lower().startswith("http") else f"https://www.ajio.com/p/{_direct_code}"
+                elif _m_code_q:
+                    _direct_code = _m_code_q.group(1).strip().lower()
+                    _direct_url = f"https://www.ajio.com/p/{_direct_code}"
+
+                _direct_db_item = None
+                if _direct_code:
+                    try:
+                        _db_p = (
+                            db.query(Product)
+                            .filter(Product.platform == "ajio", Product.url.ilike(f"%/p/{_direct_code}%"))
+                            .order_by(Product.id.desc())
+                            .first()
+                        )
+                        if _db_p and int(_db_p.current_price or 0) > 0:
+                            _db_sz = json.loads(_db_p.sizes_json or "[]")
+                            _in_s, _oo_s = [], []
+                            if isinstance(_db_sz, list):
+                                for _s in _db_sz:
+                                    if isinstance(_s, dict) and str(_s.get("size") or "").strip():
+                                        (_in_s if _s.get("in_stock", True) else _oo_s).append(str(_s["size"]).strip().upper())
+                            elif isinstance(_db_sz, dict):
+                                for _k, _v in _db_sz.items():
+                                    (_in_s if bool(_v) else _oo_s).append(str(_k).strip().upper())
+                            _db_bill = _CTX["calc_bill"](
+                                selling_price=int(_db_p.current_price or 0),
+                                coupons=json.loads(_db_p.coupons_json or "[]"),
+                                delivery_fee_cfg=d_cfg,
+                                free_delivery_min=free_min,
+                                platform_fee_cfg=p_cfg,
+                            )
+                            _direct_db_item = {
+                                "sku": _direct_code,
+                                "brand": str(_db_p.brand or "Ajio"),
+                                "title": str(_db_p.title or _direct_code),
+                                "price": int(_db_p.current_price or 0),
+                                "mrp": int(_db_p.mrp or 0),
+                                "discount_pct": int(_db_p.discount_pct or 0),
+                                "image_url": str(_db_p.image_url or ""),
+                                "url": str(_db_p.url or _direct_url),
+                                "sizes": _in_s,
+                                "oos_sizes": _oo_s,
+                                "coupon_code": str(_db_bill.get("best_coupon_code") or _db_p.best_coupon_code or ""),
+                                "coupon_savings": int(_db_bill.get("best_coupon_savings") or 0),
+                                "offer_price": max(0, int(_db_p.current_price or 0) - int(_db_bill.get("best_coupon_savings") or 0)),
+                            }
+                    except Exception:
+                        _direct_db_item = None
                 db.close()
 
                 _sz_tokens = [t.strip().upper() for t in re.split(r"[\s,]+", size_f) if t.strip() and t.strip().upper() not in ("ANY", "ALL")]
                 t0_s = time.monotonic()
-                _sc_key = (q_str.lower(), min_p, max_p, sort_by, tuple(_sz_tokens), start_page)
-                _sc_cache = globals().setdefault("_AJIO_SEARCH_CACHE", {})
-                _sc_hit = _sc_cache.get(_sc_key)
-                _sc_cached_res = dict(_sc_hit[1]) if (_sc_hit and (time.time() - _sc_hit[0]) < 15) else None
-                sig_params = inspect.signature(s_fn).parameters
-                call_kwargs = {
-                    k: v for k, v in dict(
-                        query=q_str,
-                        min_price=min_p,
-                        max_price=max_p,
-                        page_size=45,
-                        sort_by=sort_by,
-                        sizes=_sz_tokens or None,
-                        scraperapi_keys=keys_now,
-                        proxies=px_now,
-                        start_page=start_page,
-                        max_pages=2,
-                    ).items() if k in sig_params
-                }
-                if _sc_cached_res is not None:
-                    res = _sc_cached_res
-                    res["credits_used"] = 0
+
+                def _hydrate_item_from_live(target_item: dict, target_url: str, fallback_title: str) -> bool:
+                    _pv_fn = _CTX.get("live_preview")
+                    if not _pv_fn or not target_url.startswith("http"):
+                        return False
+                    try:
+                        _live_d = _run_coro(_pv_fn(target_url), timeout=30) or {}
+                        _lp = int(_live_d.get("price") or _live_d.get("current_price") or 0)
+                        if _live_d and _lp > 0:
+                            target_item["brand"] = str(_live_d.get("brand") or target_item.get("brand") or "Ajio")
+                            target_item["title"] = str(_live_d.get("title") or target_item.get("title") or fallback_title)
+                            target_item["price"] = _lp
+                            target_item["mrp"] = int(_live_d.get("mrp") or 0)
+                            target_item["discount_pct"] = int(_live_d.get("off") or _live_d.get("discount_pct") or 0)
+                            target_item["image_url"] = str(_live_d.get("img") or _live_d.get("image_url") or "")
+                            if _live_d.get("url"):
+                                target_item["url"] = str(_live_d["url"])
+                            if _live_d.get("live_sizes"):
+                                target_item["sizes"] = list(_live_d["live_sizes"])
+                            if _live_d.get("oos_sizes"):
+                                target_item["oos_sizes"] = list(_live_d["oos_sizes"])
+                            if _live_d.get("best_coupon"):
+                                target_item["coupon_code"] = str(_live_d["best_coupon"])
+                            if int(_live_d.get("coupon_sav") or 0) > 0:
+                                target_item["coupon_savings"] = int(_live_d["coupon_sav"])
+                                target_item["offer_price"] = max(0, _lp - int(_live_d["coupon_sav"]))
+                            return True
+                    except Exception:
+                        pass
+                    return False
+
+                if _direct_db_item is not None:
+                    res = {"items": [_direct_db_item], "credits_used": 0, "total_scanned": 1, "total_on_ajio": 1}
+                    raw_items = [_direct_db_item]
+                elif _direct_code and _direct_url:
+                    _stub_item = {"sku": _direct_code, "brand": "Ajio", "title": _direct_code, "price": 0, "mrp": 0, "discount_pct": 0, "image_url": "", "url": _direct_url}
+                    if _hydrate_item_from_live(_stub_item, _direct_url, _direct_code):
+                        res = {"items": [_stub_item], "credits_used": 10, "total_scanned": 1, "total_on_ajio": 1}
+                        raw_items = [_stub_item]
+                    else:
+                        res = {"items": [], "credits_used": 0, "total_scanned": 0, "total_on_ajio": 0}
+                        raw_items = []
                 else:
-                    res = _run_coro(s_fn(**call_kwargs), timeout=45) or {}
-                    if res.get("items") is not None:
-                        if len(_sc_cache) > 40:
-                            _sc_cache.clear()
-                        _sc_cache[_sc_key] = (time.time(), dict(res))
-                raw_items = list(res.get("items") or [])
-                # ART number search upgrade in WebView: if 12-digit ART returned empty or blank redirect stub (price==0),
-                # query base9 for full product cards (photo+price+MRP) or live-scrape the redirected PDP!
-                _m_art_q = re.fullmatch(r"(?:ART\s*[:#-]?\s*)?([4-7]\d{8}(?:\d{3})?)", q_str, re.I)
-                if _m_art_q:
-                    _art_num = _m_art_q.group(1)
-                    _art_b9 = _art_num[:9]
-                    _is_stub = (not raw_items) or (len(raw_items) == 1 and int(raw_items[0].get("price") or 0) == 0)
-                    if _is_stub and len(_art_num) > 9:
-                        try:
-                            _b9_kw = dict(call_kwargs, query=_art_b9, max_pages=1, page_size=15)
-                            _b9_res = _run_coro(s_fn(**_b9_kw), timeout=30) or {}
-                            _b9_items = list(_b9_res.get("items") or [])
-                            if _b9_items:
-                                raw_items = _b9_items
-                                res["credits_used"] = int(res.get("credits_used") or 0) + int(_b9_res.get("credits_used") or 0)
-                                res["total_scanned"] = len(raw_items)
-                                res["total_on_ajio"] = int(_b9_res.get("total_on_ajio") or len(raw_items))
-                        except Exception:
-                            pass
-                    # If still a redirect stub with URL, hydrate photo/price/title via live PDP scrape
-                    if len(raw_items) == 1 and int(raw_items[0].get("price") or 0) == 0 and str(raw_items[0].get("url") or "").startswith("http"):
-                        _pv_fn = _CTX.get("live_preview")
-                        if _pv_fn:
+                    _sc_key = (q_str.lower(), min_p, max_p, sort_by, tuple(_sz_tokens), start_page)
+                    _sc_cache = globals().setdefault("_AJIO_SEARCH_CACHE", {})
+                    _sc_hit = _sc_cache.get(_sc_key)
+                    _sc_cached_res = dict(_sc_hit[1]) if (_sc_hit and (time.time() - _sc_hit[0]) < 15) else None
+                    sig_params = inspect.signature(s_fn).parameters
+                    call_kwargs = {
+                        k: v for k, v in dict(
+                            query=q_str,
+                            min_price=min_p,
+                            max_price=max_p,
+                            page_size=45,
+                            sort_by=sort_by,
+                            sizes=_sz_tokens or None,
+                            scraperapi_keys=keys_now,
+                            proxies=px_now,
+                            start_page=start_page,
+                            max_pages=2,
+                        ).items() if k in sig_params
+                    }
+                    if _sc_cached_res is not None:
+                        res = _sc_cached_res
+                        res["credits_used"] = 0
+                    else:
+                        res = _run_coro(s_fn(**call_kwargs), timeout=45) or {}
+                        if res.get("items") is not None:
+                            if len(_sc_cache) > 40:
+                                _sc_cache.clear()
+                            _sc_cache[_sc_key] = (time.time(), dict(res))
+                    raw_items = list(res.get("items") or [])
+                    # ART number search upgrade in WebView: if 12-digit ART returned empty or blank redirect stub (price==0),
+                    # query base9 for full product cards (photo+price+MRP) or live-scrape the redirected PDP!
+                    _m_art_q = re.fullmatch(r"(?:ART\s*[:#-]?\s*)?([4-7]\d{8}(?:\d{3})?)", q_str, re.I)
+                    if _m_art_q:
+                        _art_num = _m_art_q.group(1)
+                        _art_b9 = _art_num[:9]
+                        _is_stub = (not raw_items) or (len(raw_items) == 1 and int(raw_items[0].get("price") or 0) == 0)
+                        if _is_stub and len(_art_num) > 9:
                             try:
-                                _live_d = _run_coro(_pv_fn(raw_items[0]["url"]), timeout=25) or {}
-                                if _live_d and int(_live_d.get("price") or _live_d.get("current_price") or 0) > 0:
-                                    raw_items[0]["brand"] = str(_live_d.get("brand") or raw_items[0].get("brand") or "Ajio")
-                                    raw_items[0]["title"] = str(_live_d.get("title") or raw_items[0].get("title") or _art_num)
-                                    raw_items[0]["price"] = int(_live_d.get("price") or _live_d.get("current_price") or 0)
-                                    raw_items[0]["mrp"] = int(_live_d.get("mrp") or 0)
-                                    raw_items[0]["discount_pct"] = int(_live_d.get("off") or _live_d.get("discount_pct") or 0)
-                                    raw_items[0]["image_url"] = str(_live_d.get("img") or _live_d.get("image_url") or "")
-                                    if _live_d.get("url"):
-                                        raw_items[0]["url"] = str(_live_d["url"])
+                                _b9_kw = dict(call_kwargs, query=_art_b9, max_pages=1, page_size=15)
+                                _b9_res = _run_coro(s_fn(**_b9_kw), timeout=30) or {}
+                                _b9_items = list(_b9_res.get("items") or [])
+                                if _b9_items:
+                                    raw_items = _b9_items
+                                    res["credits_used"] = int(res.get("credits_used") or 0) + int(_b9_res.get("credits_used") or 0)
+                                    res["total_scanned"] = len(raw_items)
+                                    res["total_on_ajio"] = int(_b9_res.get("total_on_ajio") or len(raw_items))
                             except Exception:
                                 pass
+                    # Universal safety net: if Ajio returned a single blank redirect stub (price==0) with a URL, hydrate via live PDP scrape!
+                    if len(raw_items) == 1 and int(raw_items[0].get("price") or 0) == 0 and str(raw_items[0].get("url") or "").startswith("http"):
+                        _hydrate_item_from_live(raw_items[0], str(raw_items[0]["url"]), q_str)
                 elapsed_s = round(time.monotonic() - t0_s, 1)
 
                 _now_utc = datetime.utcnow()
@@ -2304,6 +2388,8 @@ function _syncLogsAutoRefresh() {
   }, 15000);
 }
 _syncLogsAutoRefresh();
+const _INIT_PID = Number(new URLSearchParams(window.location.search).get('pid') || 0);
+let _INIT_PID_DONE = false;
 async function loadData(silent = false) {
   try {
     if (!silent && !S.data) {
@@ -2313,6 +2399,13 @@ async function loadData(silent = false) {
     updateHeader();
     renderDock();
     renderMain();
+    if (_INIT_PID > 0 && !_INIT_PID_DONE) {
+      _INIT_PID_DONE = true;
+      if ((S.data.products || []).some(p => Number(p.id) === _INIT_PID)) {
+        openDeal(_INIT_PID);
+        return;
+      }
+    }
     if (S.detailPid) renderDetailSheet();
   } catch (e) {
     document.getElementById('mainView').innerHTML = `<div class="card"><div class="ctitle">Connection Error</div><div style="font-size:12px;color:var(--err)">${esc(e.message)}</div><button class="btn pri" onclick="loadData()">↻ Retry</button></div>`;
@@ -2413,6 +2506,28 @@ function viewDeals() {
 }
 
 /* ==================== PRODUCT DETAIL SHEET (INLINE SCRUBBABLE CHART + ALL WORKING BUTTONS) ==================== */
+function _mergeHistSafe(prev, next) {
+  if (!next || !(next.points || []).length) return prev || next;
+  const oldPts = (prev && Array.isArray(prev.points)) ? prev.points : [];
+  const newPts = next.points;
+  // Guard against transient external API miss downgrading a rich 50-150pt graph down to a 2-10pt local fallback
+  if (oldPts.length >= 15 && newPts.length <= 12 && oldPts.length > newPts.length) {
+    const mergedPts = oldPts.slice();
+    const lastOld = mergedPts[mergedPts.length - 1];
+    const lastNew = newPts[newPts.length - 1];
+    if (lastNew && (!lastOld || Number(lastNew.t || 0) > Number(lastOld.t || 0))) {
+      mergedPts.push(lastNew);
+    }
+    return Object.assign({}, prev, {
+      points: mergedPts,
+      synced_at: next.synced_at || prev.synced_at,
+      elapsed_s: next.elapsed_s != null ? next.elapsed_s : prev.elapsed_s,
+      credits_used: next.credits_used != null ? next.credits_used : prev.credits_used,
+      now: next.now || prev.now,
+    });
+  }
+  return next;
+}
 async function openDeal(pid, scrollToAnalytics = false) {
   S.pvReqId = (S.pvReqId || 0) + 1;
   S.detailPid = pid;
@@ -2447,8 +2562,9 @@ async function openDeal(pid, scrollToAnalytics = false) {
       S.detailHistSyncing = false;
       S.detailHistLoading = false;
       if (r && (r.points || []).length) {
-        S.detailHist = r;
-        S.histCache[pid] = { t: Date.now(), d: r };
+        const merged = _mergeHistSafe(S.detailHist, r);
+        S.detailHist = merged;
+        S.histCache[pid] = { t: Date.now(), d: merged };
         S.histFreshAt[pid] = Date.now();
       }
       renderDetailSheet(false);
@@ -2892,7 +3008,7 @@ function renderDetailSheet(resetScroll = false) {
           </div>
           <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:4px">
             <div style="font-size:13.5px;font-weight:900;line-height:1.28">${esc(p.title)}</div>
-            ${(() => { const sm = (S.lastScrapeMeta && S.lastScrapeMeta[p.id]) || (p.last_spd != null ? { s: p.last_spd, cr: p.last_cr } : null); return `<div style="font-size:10.5px;color:var(--muted)">${p.color ? esc(p.color) + ' · ' : ''}Scraped: <b style="color:var(--text)">${esc(p.checked_at)}</b>${sm ? ` · <b style="color:var(--ok)">⚡ ${sm.s}s${sm.cr != null ? ' · ' + sm.cr + ' cr' : ''}</b>` : ''}</div>`; })()}
+            ${(() => { const sm = (S.lastScrapeMeta && S.lastScrapeMeta[p.id]) || (p.last_spd != null ? { s: p.last_spd, cr: p.last_cr } : null); const codePill = (p.store === 'ajio' && p.sku) ? `<button class="mpill" style="border:none;cursor:pointer;font-size:10px;padding:1px 7px;vertical-align:middle" data-copy="${esc(p.sku)}" title="Copy Ajio product code">📋 ${esc(p.sku)}</button>` : ''; return `<div style="font-size:10.5px;color:var(--muted);display:flex;flex-wrap:wrap;align-items:center;gap:4px">${p.color ? `<span>${esc(p.color)}</span><span>·</span>` : ''}${codePill ? `${codePill}<span>·</span>` : ''}<span>Scraped: <b style="color:var(--text)">${esc(p.checked_at)}</b>${sm ? ` · <b style="color:var(--ok)">⚡ ${sm.s}s${sm.cr != null ? ' · ' + sm.cr + ' cr' : ''}</b>` : ''}</span></div>`; })()}
             <div class="dprices">
               <span class="pnow" style="font-size:18px">${inr(p.price)}</span>
               ${p.mrp > p.price ? `<span class="pmrp">${inr(p.mrp)}</span>` : ''}
@@ -3814,23 +3930,28 @@ document.addEventListener('click', async (e) => {
 
     if (act === 'refreshHist') {
       const pid = Number(actEl.dataset.pid);
-      S.detailHistLoading = true;
+      const _hasOld = !!(S.detailHist && (S.detailHist.points || []).length);
+      if (_hasOld) { S.detailHistSyncing = true; } else { S.detailHistLoading = true; }
       renderDetailSheet(false);
       toast('Syncing live price graph...');
       try {
         const hr = await api('POST', 'product/history', { pid, force: true });
         if (S.detailPid === pid) {
-          S.detailHist = hr;
+          const merged = _mergeHistSafe(S.detailHist, hr);
+          S.detailHist = merged;
           S.detailHistLoading = false;
+          S.detailHistSyncing = false;
           S.histCache = S.histCache || {};
-          S.histCache[pid] = { t: Date.now(), d: hr };
+          S.histCache[pid] = { t: Date.now(), d: merged };
+          S.histFreshAt = S.histFreshAt || {};
+          S.histFreshAt[pid] = Date.now();
           renderDetailSheet(false);
         }
         const crS = (hr && Number(hr.credits_used || 0) > 0) ? ` · ${hr.credits_used} cr` : ' · 0 cr';
         toast(`📈 Graph synced in ${(hr && hr.elapsed_s != null) ? hr.elapsed_s : '?'}s${crS}`);
         loadData(true);
       } catch (err) {
-        if (S.detailPid === pid) { S.detailHistLoading = false; renderDetailSheet(false); }
+        if (S.detailPid === pid) { S.detailHistLoading = false; S.detailHistSyncing = false; renderDetailSheet(false); }
         toast(err && err.message ? err.message : 'Graph sync failed');
       }
       return;
