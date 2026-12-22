@@ -1,4 +1,4 @@
-# DMRX ALERT | scraper.py | v77 · 20 Dec 2026 · 08:08 PM IST
+# DMRX ALERT | scraper.py | v78 · 22 Dec 2026 · 09:05 AM IST
 import logging
 logger = logging.getLogger("scraper")
 import asyncio
@@ -26,16 +26,43 @@ AJIO_URL_REGEX = re.compile(
 
 # Stores last raw Ajio API response keys for /debug_last
 LAST_RAW_DEBUG: Dict[str, Any] = {}
-_KEY_LAST_REMAINING: Dict[str, int] = {}  # Tracks real ScraperAPI credit delta (0-cost /account)
+_KEY_LAST_REMAINING: Dict[str, int] = {}  # Tracks live remaining credits across providers
 _KEY_COOLDOWN: Dict[str, float] = {}      # 10-min cooldown for keys returning HTTP 401/403
+_KEY_PROVIDER: Dict[str, str] = {}        # Auto-detected provider per key: scraperapi | scrapingant | scrapedo
+_ANT_KEY_SEMS: Dict[str, asyncio.Semaphore] = {}  # Respect ScrapingAnt free plan concurrency=1
 _AJIO_INFLIGHT_TASKS: Dict[str, asyncio.Future] = {}  # Deduplicate concurrent identical PDP scrapes
 
 
+def parse_provider_key(raw_key: str) -> Tuple[str, str]:
+    """Parses optional explicit prefix (ant:/sdo:/sapi:) or returns cached provider + clean token."""
+    k = (raw_key or "").strip()
+    low = k.lower()
+    for pref, prov in (
+        ("scrapingant:", "scrapingant"),
+        ("ant:", "scrapingant"),
+        ("scrapedo:", "scrapedo"),
+        ("sdo:", "scrapedo"),
+        ("scraperapi:", "scraperapi"),
+        ("sapi:", "scraperapi"),
+    ):
+        if low.startswith(pref):
+            return prov, k[len(pref):].strip()
+    return _KEY_PROVIDER.get(k, ""), k
+
+
+def _get_ant_sem(token: str) -> asyncio.Semaphore:
+    sem = _ANT_KEY_SEMS.get(token)
+    if sem is None:
+        sem = asyncio.Semaphore(1)
+        _ANT_KEY_SEMS[token] = sem
+    return sem
+
+
 def _estimate_sapi_credits(params: Dict[str, Any], resp_headers: Optional[Any] = None, endpoint: str = "") -> int:
-    """Exact ScraperAPI credit calculator: prefers live sa-credit-cost header, then official domain/mode cost."""
+    """Exact multi-provider credit calculator: prefers live cost headers, then mode cost."""
     if resp_headers is not None:
         _hdr_map = {str(k).lower(): v for k, v in resp_headers.items()} if hasattr(resp_headers, "items") else {}
-        for hk in ("sa-credit-cost", "x-scraperapi-credits-used", "x-credit-cost", "x-api-credits-used"):
+        for hk in ("ant-credits-cost", "scrape.do-request-cost", "sa-credit-cost", "x-scraperapi-credits-used", "x-credit-cost", "x-api-credits-used"):
             hv = _hdr_map.get(hk)
             if hv is not None:
                 try:
@@ -97,10 +124,11 @@ _AJIO_DIRECT_BLOCKED_UNTIL = 0.0
 
 
 def mask_api_key(key: str) -> str:
-    k = (key or "").strip()
-    if len(k) >= 10:
-        return f"{k[:6]}•••{k[-4:]}"
-    return "Set" if k else "Not Set"
+    prov, tok = parse_provider_key(key)
+    tag = {"scrapingant": "ANT·", "scrapedo": "SDO·", "scraperapi": "SAPI·"}.get(prov, "")
+    if len(tok) >= 10:
+        return f"{tag}{tok[:6]}•••{tok[-4:]}"
+    return f"{tag}Set" if tok else "Not Set"
 
 
 _KEY_EXPIRY: Dict[str, str] = {}
@@ -217,15 +245,14 @@ async def resolve_short_url(
     key_list = _rotate_keys(list(scraperapi_keys or []) + ([scraperapi_key] if scraperapi_key else []))
     for eff_sapi in key_list[:2]:
         try:
-            async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
-                resp = await client.get(
-                    "https://api.scraperapi.com",
-                    params={
-                        "api_key": eff_sapi,
-                        "url": url,
-                        "country_code": "in",
-                        "device_type": "mobile",
-                    },
+            async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+                resp, _, _ = await fetch_via_api_provider(
+                    client,
+                    eff_sapi,
+                    url,
+                    country_code="in",
+                    device_type="mobile",
+                    timeout=14.0,
                 )
                 hit = _extract_ajio_pdp_from_blob(str(resp.url)) or _extract_ajio_pdp_from_blob(resp.text or "")
                 if hit:
@@ -1039,55 +1066,186 @@ async def check_scraperapi_credits(api_key: str) -> Tuple[bool, str]:
 
 
 async def check_scraperapi_key_detail(api_key: str) -> Dict[str, Any]:
+    """Multi-provider live credit check with auto-detection (ScraperAPI, ScrapingAnt, Scrape.do)."""
     key = (api_key or "").strip()
     if not key:
-        return {"key": "", "masked": "Not Set", "ok": False, "remaining": 0, "limit": 0, "used": 0, "summary": "Key is not set."}
-    try:
-        client = _get_http_client()
-        resp = await client.get("https://api.scraperapi.com/account", params={"api_key": key}, timeout=12.0)
-        if resp.status_code == 200:
-            d = resp.json()
-            used = int(d.get("requestCount", 0) or 0)
-            limit = int(d.get("requestLimit", 0) or 0)
-            rem = max(0, limit - used)
-            exp_raw = ""
-            for ek in ("trialEndDate", "trial_end_date", "expiryDate", "validUntil", "nextBillingDate", "resetDate", "planEndDate"):
-                if d.get(ek):
-                    exp_raw = str(d.get(ek)).strip()
-                    break
-            _KEY_LAST_REMAINING[key] = rem
-            _exp_norm = _normalize_expiry_date(exp_raw)
-            if _exp_norm != "9999-99-99":
-                _KEY_EXPIRY[key] = _exp_norm
-            return {
-                "key": key,
-                "masked": mask_api_key(key),
-                "ok": True,
-                "remaining": rem,
-                "limit": limit,
-                "used": used,
-                "expiry_raw": exp_raw,
-                "summary": f"{rem:,} / {limit:,} left (Used: {used:,})",
-            }
+        return {"key": "", "masked": "Not Set", "ok": False, "provider": "", "remaining": 0, "limit": 0, "used": 0, "summary": "Key is not set."}
+    prov_hint, tok = parse_provider_key(key)
+    client = _get_http_client()
+
+    async def _chk_sapi() -> Optional[Dict[str, Any]]:
+        resp = await client.get("https://api.scraperapi.com/account", params={"api_key": tok}, timeout=10.0)
+        if resp.status_code != 200:
+            return None
+        d = resp.json()
+        used = int(d.get("requestCount", 0) or 0)
+        limit = int(d.get("requestLimit", 0) or 0)
+        rem = max(0, limit - used)
+        exp_raw = ""
+        for ek in ("trialEndDate", "trial_end_date", "expiryDate", "validUntil", "nextBillingDate", "resetDate", "planEndDate"):
+            if d.get(ek):
+                exp_raw = str(d.get(ek)).strip()
+                break
+        _KEY_PROVIDER[key] = "scraperapi"
+        _KEY_LAST_REMAINING[key] = rem
+        if rem > 0:
+            _KEY_COOLDOWN.pop(key, None)
+        _exp_norm = _normalize_expiry_date(exp_raw)
+        if _exp_norm != "9999-99-99":
+            _KEY_EXPIRY[key] = _exp_norm
         return {
-            "key": key,
-            "masked": mask_api_key(key),
-            "ok": False,
-            "remaining": 0,
-            "limit": 0,
-            "used": 0,
-            "summary": f"HTTP {resp.status_code}",
+            "key": key, "masked": mask_api_key(key), "ok": True, "provider": "ScraperAPI",
+            "remaining": rem, "limit": limit, "used": used, "expiry_raw": exp_raw,
+            "summary": f"[ScraperAPI] {rem:,} / {limit:,} left (Used: {used:,})",
         }
-    except Exception as exc:
+
+    async def _chk_ant() -> Optional[Dict[str, Any]]:
+        resp = await client.get("https://api.scrapingant.com/v2/usage", params={"x-api-key": tok}, timeout=10.0)
+        if resp.status_code != 200:
+            return None
+        d = resp.json()
+        limit = int(d.get("plan_total_credits", 0) or 0)
+        rem = int(d.get("remained_credits", 0) or 0)
+        used = max(0, limit - rem)
+        exp_raw = str(d.get("end_date") or "").strip()
+        _KEY_PROVIDER[key] = "scrapingant"
+        _KEY_LAST_REMAINING[key] = rem
+        if rem > 0:
+            _KEY_COOLDOWN.pop(key, None)
+        _exp_norm = _normalize_expiry_date(exp_raw)
+        if _exp_norm != "9999-99-99":
+            _KEY_EXPIRY[key] = _exp_norm
         return {
-            "key": key,
-            "masked": mask_api_key(key),
-            "ok": False,
-            "remaining": 0,
-            "limit": 0,
-            "used": 0,
-            "summary": str(exc)[:60],
+            "key": key, "masked": mask_api_key(key), "ok": True, "provider": "ScrapingAnt",
+            "remaining": rem, "limit": limit, "used": used, "expiry_raw": exp_raw,
+            "summary": f"[ScrapingAnt] {rem:,} / {limit:,} left (Used: {used:,})",
         }
+
+    async def _chk_sdo() -> Optional[Dict[str, Any]]:
+        resp = await client.get("https://api.scrape.do/info", params={"token": tok}, timeout=10.0)
+        if resp.status_code != 200:
+            return None
+        d = resp.json()
+        limit = int(d.get("MaxMonthlyRequest") or d.get("maxMonthlyRequest") or d.get("MonthlyLimit") or d.get("monthlyLimit") or d.get("MaxRequest") or 0)
+        rem = int(d.get("RemainingMonthlyRequest") or d.get("remainingMonthlyRequest") or d.get("RemainingCredits") or d.get("remainingCredits") or d.get("Remaining") or 0)
+        used = max(0, limit - rem) if limit > 0 else int(d.get("UsedMonthlyRequest") or d.get("usedMonthlyRequest") or 0)
+        exp_raw = str(d.get("ExpirationDate") or d.get("expirationDate") or d.get("NextResetDate") or "").strip()
+        _KEY_PROVIDER[key] = "scrapedo"
+        _KEY_LAST_REMAINING[key] = rem
+        if rem > 0:
+            _KEY_COOLDOWN.pop(key, None)
+        _exp_norm = _normalize_expiry_date(exp_raw)
+        if _exp_norm != "9999-99-99":
+            _KEY_EXPIRY[key] = _exp_norm
+        return {
+            "key": key, "masked": mask_api_key(key), "ok": True, "provider": "Scrape.do",
+            "remaining": rem, "limit": limit, "used": used, "expiry_raw": exp_raw,
+            "summary": f"[Scrape.do] {rem:,} / {limit:,} left (Used: {used:,})",
+        }
+
+    order = (
+        [_chk_ant] if prov_hint == "scrapingant"
+        else [_chk_sdo] if prov_hint == "scrapedo"
+        else [_chk_sapi] if prov_hint == "scraperapi"
+        else [_chk_sapi, _chk_ant, _chk_sdo]
+    )
+    last_exc = ""
+    for fn in order:
+        try:
+            res = await fn()
+            if res is not None:
+                return res
+        except Exception as exc:
+            last_exc = str(exc)[:60]
+    return {
+        "key": key,
+        "masked": mask_api_key(key),
+        "ok": False,
+        "provider": prov_hint or "Unknown",
+        "remaining": 0,
+        "limit": 0,
+        "used": 0,
+        "summary": last_exc or "Invalid/Expired (checked ScraperAPI, ScrapingAnt, Scrape.do)",
+    }
+
+
+async def fetch_via_api_provider(
+    client: httpx.AsyncClient,
+    raw_key: str,
+    target_url: str,
+    *,
+    country_code: str = "in",
+    device_type: str = "mobile",
+    premium: bool = False,
+    render_js: bool = False,
+    extra_sapi_params: Optional[Dict[str, Any]] = None,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: float = 15.0,
+) -> Tuple[httpx.Response, str, Dict[str, Any]]:
+    """Universal HTTP GET router across ScraperAPI, ScrapingAnt, and Scrape.do."""
+    prov, tok = parse_provider_key(raw_key)
+    if not prov:
+        info = await check_scraperapi_key_detail(raw_key)
+        prov, tok = parse_provider_key(raw_key)
+        if not prov and not info.get("ok"):
+            prov = "scraperapi"
+
+    if prov == "scrapingant":
+        ant_params: Dict[str, Any] = {
+            "x-api-key": tok,
+            "url": target_url,
+            "browser": "true" if render_js else "false",
+            "proxy_type": "residential" if premium else "datacenter",
+        }
+        if country_code:
+            ant_params["proxy_country"] = country_code.upper()
+        if render_js:
+            ant_params["block_resource"] = ["image", "media", "font"]
+        async with _get_ant_sem(tok):
+            resp = await client.get(
+                "https://api.scrapingant.com/v2/general",
+                params=ant_params,
+                timeout=max(timeout, 18.0 if render_js else 12.0),
+            )
+        return resp, "scrapingant", ant_params
+
+    if prov == "scrapedo":
+        sdo_params: Dict[str, Any] = {
+            "token": tok,
+            "url": target_url,
+        }
+        if country_code:
+            sdo_params["geoCode"] = country_code.lower()
+        if premium:
+            sdo_params["super"] = "true"
+        if render_js:
+            sdo_params["render"] = "true"
+        resp = await client.get(
+            "https://api.scrape.do",
+            params=sdo_params,
+            timeout=max(timeout, 15.0),
+        )
+        return resp, "scrapedo", sdo_params
+
+    # Default: ScraperAPI
+    sapi_params: Dict[str, Any] = {"api_key": tok, "url": target_url}
+    if country_code:
+        sapi_params["country_code"] = country_code.lower()
+    if device_type:
+        sapi_params["device_type"] = device_type
+    if premium:
+        sapi_params["premium"] = "true"
+    if render_js:
+        sapi_params["render"] = "true"
+    if extra_sapi_params:
+        sapi_params.update(extra_sapi_params)
+    resp = await client.get(
+        "https://api.scraperapi.com",
+        params=sapi_params,
+        headers=headers,
+        timeout=timeout,
+    )
+    return resp, "scraperapi", sapi_params
 
 
 async def check_all_scraperapi_credits(keys: List[str]) -> List[Dict[str, Any]]:
@@ -1335,12 +1493,22 @@ async def _fetch_via_scraperapi(
             break
         _t_pdp = time.monotonic()
         try:
-            resp = await client.get(
-                "https://api.scraperapi.com",
-                params=params,
+            _is_prem_t = str(params.get("premium", "")).lower() == "true"
+            _is_rend_t = str(params.get("render", "")).lower() == "true"
+            _extra_t = {k: v for k, v in params.items() if k not in ("api_key", "url", "country_code", "device_type", "premium", "render")}
+            resp, _prov_used, _eff_params = await fetch_via_api_provider(
+                client,
+                scraperapi_key,
+                str(params.get("url") or api_url),
+                country_code="in",
+                device_type="mobile",
+                premium=_is_prem_t,
+                render_js=_is_rend_t,
+                extra_sapi_params=_extra_t or None,
                 headers=base_headers if send_hdrs else None,
-                timeout=min(_tier_timeouts.get(label, 8.0), _rem),
+                timeout=min(_tier_timeouts.get(label, 12.0) + (6.0 if _KEY_PROVIDER.get(scraperapi_key) == "scrapingant" else 0.0), max(_rem, 12.0)),
             )
+            params = _eff_params
             logger.info("[PERF] AJIO_PDP sku=%s tier=%s status=%d ms=%d", sku, label, resp.status_code, int((time.monotonic() - _t_pdp) * 1000))
             if resp.status_code == 401:
                 _KEY_LAST_REMAINING[scraperapi_key] = 0
@@ -2707,7 +2875,12 @@ async def search_ajio_products(
             params = {"api_key": _t_key, "url": u, **_t_extra}
             _t_srch = time.monotonic()
             try:
-                r = await client.get("https://api.scraperapi.com", params=params, timeout=_t_out)
+                r, _, params = await fetch_via_api_provider(
+                    client, _t_key, u,
+                    country_code="in", device_type="mobile",
+                    premium=str(_t_extra.get("premium", "")).lower() == "true",
+                    timeout=_t_out,
+                )
                 logger.info("[PERF] AJIO_SEARCH_TURBO pg=%d tier=%s status=%d ms=%d", pg_idx, _t_lbl, r.status_code, int((time.monotonic() - _t_srch) * 1000))
                 if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():
                     cr = _estimate_sapi_credits(params, r.headers)
@@ -2731,7 +2904,12 @@ async def search_ajio_products(
             for label, extra, t_out in _tiers:
                 params = {"api_key": key, "url": first_url, **extra}
                 try:
-                    r = await client.get("https://api.scraperapi.com", params=params, timeout=t_out)
+                    r, _, params = await fetch_via_api_provider(
+                        client, key, first_url,
+                        country_code="in", device_type="mobile",
+                        premium=str(extra.get("premium", "")).lower() == "true",
+                        timeout=t_out,
+                    )
                     if r.status_code in (401, 403, 429):
                         errors.append(f"{label}: HTTP {r.status_code}")
                         break
@@ -2806,7 +2984,12 @@ async def search_ajio_products(
                 try:
                     if win_backend["kind"] == "sapi":
                         params = {"api_key": win_backend["key"], "url": u, **win_backend["extra"]}
-                        r = await client.get("https://api.scraperapi.com", params=params, timeout=min(14.0, win_backend["t_out"]))
+                        r, _, params = await fetch_via_api_provider(
+                            client, win_backend["key"], u,
+                            country_code="in", device_type="mobile",
+                            premium=str(win_backend["extra"].get("premium", "")).lower() == "true",
+                            timeout=min(16.0, win_backend["t_out"]),
+                        )
                         if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():
                             cr = _estimate_sapi_credits(params, r.headers)
                             js = r.json()

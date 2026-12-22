@@ -1,4 +1,4 @@
-# DMRX ALERT | bot.py | v77 · 20 Dec 2026 · 08:08 PM IST
+# DMRX ALERT | bot.py | v78 · 22 Dec 2026 · 09:05 AM IST
 import asyncio
 import time
 import csv
@@ -1129,11 +1129,11 @@ def start_monitor_ticker(app: Application) -> None:
     )
     app.job_queue.run_repeating(
         run_key_health_monitor,
-        interval=21600,  # every 6 hours
-        first=90,
+        interval=900,  # every 15 minutes — keeps all API tokens/credits auto-refreshed
+        first=20,
         name="key_health_monitor",
     )
-    logger.info("Started smart 1-min per-alert monitor ticker + 6h ScraperAPI key expiry monitor.")
+    logger.info("Started smart 1-min per-alert monitor ticker + 15-min multi-provider API credit auto-refresh.")
 
 
 # ==================== CORE SCRAPE & FORMATTERS ====================
@@ -6311,7 +6311,7 @@ async def cmd_setkey(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not args:
         PENDING_INPUT[chat_id] = {"mode": "scraperapi_add"}
         await update.message.reply_text(
-            f"<b>🚀 Paste your ScraperAPI key(s) (one per line · max {MAX_API_KEYS}):</b>",
+            f"<b>🚀 Paste your API key(s) — ScraperAPI, ScrapingAnt, or Scrape.do (auto-detected · one per line · max {MAX_API_KEYS}):</b>",
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup([[styled_btn("❌ Cancel", callback_data="cfg:cancel", style="danger")]]),
         )
@@ -9865,19 +9865,19 @@ async def post_init(app: Application) -> None:
         [
             BotCommand("start", "Open DMRX ALERT Dashboard"),
             BotCommand("web", "Open DMRX ALERT WebView Directly"),
-            BotCommand("diag", "Run Full Auto-QA Diagnostics"),
-            BotCommand("ocrkey", "Set Free OCR.Space Key (Tag Scan)"),
             BotCommand("list", "My Tracked Watchlist"),
             BotCommand("alerts", "Manage Alerts (Price, Size, Time)"),
-            BotCommand("status", "Live Monitor Health"),
+            BotCommand("setkey", "Add API Key (ScraperAPI / ScrapingAnt / Scrape.do)"),
+            BotCommand("credits", "Live Credits of All API Keys"),
+            BotCommand("checknow", "Refresh All Tracked Products Live"),
+            BotCommand("settings", "Settings (API Keys, Proxies, Fees)"),
             BotCommand("logs", "Bot Activity, Sites & Credit Logs"),
-            BotCommand("checknow", "Check All Tracked Products Live"),
-            BotCommand("settings", "Settings (API Keys, Cookies, Fees)"),
-            BotCommand("setkey", "Add ScraperAPI Key(s) to Pool"),
-            BotCommand("credits", "Check Credits of All API Keys"),
+            BotCommand("status", "Live Monitor Health"),
             BotCommand("proxies", "Manage & Test Proxy Pool"),
             BotCommand("setinterval", "Set Default Auto-Check Speed"),
             BotCommand("setfees", "Set Delivery & Platform Fees"),
+            BotCommand("ocrkey", "Set Free OCR.Space Key (Tag Scan)"),
+            BotCommand("diag", "Run Full Auto-QA Diagnostics"),
             BotCommand("debug_last", "Inspect Last Live Fetch Debug"),
         ]
     )

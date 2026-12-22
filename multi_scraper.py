@@ -1,3 +1,4 @@
+# DMRX ALERT | multi_scraper.py | v78 · 22 Dec 2026 · 09:05 AM IST
 """
 ShopPulse Pro — Production Multi-Platform Scraper Engine (v3.0)
 Supports: Ajio · Amazon India · Flipkart · Myntra
@@ -34,6 +35,7 @@ from scraper import (
     _rotate_proxies,
     check_scraperapi_key_detail,
     fetch_ajio_product,
+    fetch_via_api_provider,
     mask_api_key,
     mask_proxy_label,
 )
@@ -816,21 +818,35 @@ async def _fetch_html_multi(
 
     # Filter out known 0-credit / dead keys immediately (0ms, no wasted HTTP round-trips)
     healthy_keys = [k for k in keys if _KEY_LAST_REMAINING.get(k, 1) > 0] or keys
-    total_billed_cr = 0
-    for key in healthy_keys[:2]:
+    overall_billed_cr = 0
+    for key in healthy_keys[:3]:
         masked = mask_api_key(key)
+        key_billed_cr = 0
         key_dead = False
+        not_found_404 = False
         for mode_name, mode_params, req_timeout in modes:
             _myn_sess = str(random.randint(10000, 999999)) if platform == "myntra" else ""
             params = {"api_key": key, "url": target_url, **mode_params, **({"session_number": _myn_sess} if _myn_sess else {})}
             step_cost = _mode_cost(params)
+            _ms_extra = {k: v for k, v in mode_params.items() if k not in ("country_code", "device_type", "premium", "render")}
+            if _myn_sess:
+                _ms_extra["session_number"] = _myn_sess
             try:
-                resp = await client.get("https://api.scraperapi.com", params=params, timeout=req_timeout)
+                resp, _, params = await fetch_via_api_provider(
+                    client, key, target_url,
+                    country_code=str(mode_params.get("country_code") or "in"),
+                    device_type=str(mode_params.get("device_type") or "desktop"),
+                    premium=str(mode_params.get("premium", "")).lower() == "true",
+                    render_js=str(mode_params.get("render", "")).lower() == "true",
+                    extra_sapi_params=_ms_extra or None,
+                    timeout=req_timeout,
+                )
                 body = resp.text or ""
                 sa_final = resp.headers.get("sa-final-url") or resp.headers.get("x-final-url") or ""
                 if resp.status_code == 200:
                     _real_step = max(step_cost, _safe_estimate_sapi_credits(params, resp_headers=resp.headers))
-                    total_billed_cr += _real_step
+                    key_billed_cr += _real_step
+                    overall_billed_cr += _real_step
 
                 # If target_url was still a short link and body/header revealed the real PDP URL, normalize & re-fetch!
                 if _is_short_link(target_url):
@@ -840,11 +856,21 @@ async def _fetch_html_multi(
                     if cand and not _is_short_link(cand) and detect_platform(cand):
                         target_url = cand
                         params["url"] = target_url
-                        resp = await client.get("https://api.scraperapi.com", params=params, timeout=req_timeout)
+                        resp, _, params = await fetch_via_api_provider(
+                            client, key, target_url,
+                            country_code=str(mode_params.get("country_code") or "in"),
+                            device_type=str(mode_params.get("device_type") or "desktop"),
+                            premium=str(mode_params.get("premium", "")).lower() == "true",
+                            render_js=str(mode_params.get("render", "")).lower() == "true",
+                            extra_sapi_params=_ms_extra or None,
+                            timeout=req_timeout,
+                        )
                         body = resp.text or ""
                         sa_final = resp.headers.get("sa-final-url") or target_url
                         if resp.status_code == 200:
-                            total_billed_cr += max(step_cost, _safe_estimate_sapi_credits(params, resp_headers=resp.headers))
+                            _extra_step = max(step_cost, _safe_estimate_sapi_credits(params, resp_headers=resp.headers))
+                            key_billed_cr += _extra_step
+                            overall_billed_cr += _extra_step
 
                 if resp.status_code == 401:
                     traces.append(f"{mode_name}:401")
@@ -858,6 +884,9 @@ async def _fetch_html_multi(
                         key_dead = True
                         break
                     continue
+                if resp.status_code == 429:
+                    traces.append(f"{mode_name}:429")
+                    break  # Rate-limited on this key -> rotate immediately to next key
 
                 if resp.status_code == 200 and not _is_blocked_html(platform, body) and _has_product_data(platform, body, target_url):
                     _prev_rem = _KEY_LAST_REMAINING.get(key)
@@ -878,37 +907,38 @@ async def _fetch_html_multi(
                         except Exception:
                             pass
                         if _prev_rem is not None:
-                            _after_rem = max(0, int(_prev_rem) - total_billed_cr)
+                            _after_rem = max(0, int(_prev_rem) - key_billed_cr)
                             _KEY_LAST_REMAINING[key] = _after_rem
                     else:
-                        _after_rem = max(0, int(_prev_rem) - total_billed_cr)
+                        _after_rem = max(0, int(_prev_rem) - key_billed_cr)
                         _KEY_LAST_REMAINING[key] = _after_rem
                     _PLATFORM_BEST_MODE[platform] = (mode_name, time.time() + _FAST_LANE_TTL_SEC)
                     if _after_rem is not None:
-                        cr_note = f"Key {masked} · -{total_billed_cr} cr · Left: {_after_rem:,}/{_lim:,}"
+                        cr_note = f"Key {masked} · -{key_billed_cr} cr · Left: {_after_rem:,}/{_lim:,}"
                     else:
                         if key in _KEY_LAST_REMAINING:
-                            _KEY_LAST_REMAINING[key] = max(0, _KEY_LAST_REMAINING[key] - total_billed_cr)
-                            cr_note = f"Key {masked} · -{total_billed_cr} cr · Left: {_KEY_LAST_REMAINING[key]:,}/5,000"
+                            _KEY_LAST_REMAINING[key] = max(0, _KEY_LAST_REMAINING[key] - key_billed_cr)
+                            cr_note = f"Key {masked} · -{key_billed_cr} cr · Left: {_KEY_LAST_REMAINING[key]:,}/5,000"
                         else:
-                            cr_note = f"Key {masked} · -{total_billed_cr} cr ({mode_name})"
+                            cr_note = f"Key {masked} · -{key_billed_cr} cr ({mode_name})"
                     eff_u = _normalize_store_url(sa_final, platform) if (sa_final and detect_platform(sa_final)) else target_url
                     if platform == "myntra" and _myn_sess:
                         _m_sid_s = re.search(r"/(\d{5,12})(?:/buy/?|/?(?:\?|#|$))", eff_u)
                         if _m_sid_s:
                             _MYNTRA_STICKY_SESSIONS[_m_sid_s.group(1)] = (key, _myn_sess)
-                    return body, eff_u, f"{mode_name}_{platform}", total_billed_cr, cr_note, ""
+                    return body, eff_u, f"{mode_name}_{platform}", overall_billed_cr, cr_note, ""
 
                 traces.append(f"{mode_name}:{resp.status_code}({len(body)}B)")
                 if resp.status_code == 404 and len(body) > 50000 and not _is_short_link(target_url):
+                    not_found_404 = True
                     break
             except Exception as exc:
                 traces.append(f"{mode_name}:{type(exc).__name__}")
 
-        if not key_dead:
+        if not_found_404:
             break
 
-    return None, target_url, "failed", total_billed_cr, "", " | ".join(traces[-5:])
+    return None, target_url, "failed", overall_billed_cr, "", " | ".join(traces[-5:])
 
 
 def _extract_json_ld_products(soup: BeautifulSoup) -> List[Dict[str, Any]]:
@@ -2868,7 +2898,8 @@ async def fetch_any_product(
     if not platform:
         raise ValueError("Unsupported store URL. Supported: Ajio, Amazon, Flipkart, Myntra.")
 
-    cache_key = f"{platform}:{url.strip().split('#')[0]}"
+    norm_u = _normalize_store_url(url, platform) or url.strip().split("#")[0]
+    cache_key = f"{platform}:{norm_u}"
     now_t = time.time()
     if not force_refresh:
         c_hit = _PRODUCT_CACHE.get(cache_key)
@@ -3044,6 +3075,12 @@ async def fetch_any_product(
         raise RuntimeError(
             f"{get_platform_meta(platform)['name']} page loaded ({source}, {len(html_text)}B) but price/title not found."
         )
+    if len(_PRODUCT_CACHE) >= 500:
+        _now_c = time.time()
+        for _ck in [k for k, (ts_c, _) in _PRODUCT_CACHE.items() if (_now_c - ts_c) >= _PRODUCT_CACHE_TTL_SEC]:
+            _PRODUCT_CACHE.pop(_ck, None)
+        while len(_PRODUCT_CACHE) >= 500:
+            _PRODUCT_CACHE.pop(next(iter(_PRODUCT_CACHE)), None)
     _PRODUCT_CACHE[cache_key] = (time.time(), dict(parsed))
     return parsed
 
