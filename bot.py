@@ -1,4 +1,4 @@
-# DMRX ALERT | bot.py | v78 · 22 Dec 2026 · 09:05 AM IST
+# DMRX ALERT | bot.py | v79 · 26 Dec 2026 · 04:40 AM IST
 import asyncio
 import time
 import csv
@@ -2535,7 +2535,8 @@ def _render_admin_usage_bundle(db) -> Tuple[str, str, InlineKeyboardMarkup]:
         nm = (u.full_name or u.username or str(u.chat_id))[:16]
         cr_t = int(u.credits_used_today or 0) if u.credits_reset_date == today else 0
         cr_all = int(u.credits_used_total or 0)
-        lim = "∞" if int(u.daily_credit_limit or 0) == 0 else str(u.daily_credit_limit)
+        _lv = int(u.daily_credit_limit if u.daily_credit_limit is not None else 100)
+        lim = "∞" if _lv < 0 else ("0 (Stopped)" if _lv == 0 else str(_lv))
         tbl_rows.append(f"<tr><td><b>{html.escape(nm)}</b></td><td><b>{cr_t}/{lim}</b></td><td><b>{cr_all:,}</b></td></tr>")
         fb_lines.append(f"<b>• {html.escape(nm)}: {cr_t}/{lim} today · {cr_all:,} total</b>")
     if not fb_lines:
@@ -7144,23 +7145,25 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, _overr
         if mode == "user_credit_limit":
             if not _is_admin(chat_id):
                 return
-            digits = re.sub(r"[^\d]", "", text)
-            if not digits:
+            raw_s = (text or "").strip()
+            if not re.fullmatch(r"-?\d+", raw_s):
                 PENDING_INPUT[chat_id] = state_obj
-                await update.message.reply_text("<b>❌ Enter a number (0 = unlimited, e.g. 50):</b>", parse_mode=ParseMode.HTML)
+                await update.message.reply_text("<b>❌ Enter a number (0 = stop/0 credits, -1 = unlimited, e.g. 50):</b>", parse_mode=ParseMode.HTML)
                 return
-            lim_val = max(0, min(100000, int(digits)))
+            lim_val = max(-1, min(100000, int(raw_s)))
             target_uid = int(state_obj.get("target_uid") or 0)
             db = SessionLocal()
             try:
                 u = db.query(BotUser).filter(BotUser.chat_id == target_uid).first()
                 if u:
                     u.daily_credit_limit = lim_val
+                    if lim_val == 0:
+                        db.query(Alert).filter(Alert.chat_id == target_uid, Alert.is_active == True).update({"is_active": False})
                     db.commit()
                 r_h, f_h, kb_u = _render_admin_user_detail_bundle(db, target_uid)
             finally:
                 db.close()
-            lim_txt = "Unlimited" if lim_val == 0 else f"{lim_val}/day"
+            lim_txt = "Unlimited (∞)" if lim_val < 0 else ("0/day (Stopped)" if lim_val == 0 else f"{lim_val}/day")
             await _send_rich_html(
                 context.bot,
                 chat_id,
@@ -7653,6 +7656,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 u = db.query(BotUser).filter(BotUser.chat_id == uid).first()
                 if u:
                     u.status = "allowed" if sub == "allow" else "blocked"
+                    if u.status == "blocked":
+                        db.query(Alert).filter(Alert.chat_id == uid, Alert.is_active == True).update({"is_active": False})
                     db.commit()
                     try:
                         if sub == "allow":
@@ -7675,20 +7680,22 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             elif sub == "limit" and len(parts) >= 3:
                 uid = int(parts[2])
                 kb = InlineKeyboardMarkup([
-                    [styled_btn("25 / day", callback_data=f"adm:setlim:{uid}:25", style="primary"),
-                     styled_btn("50 / day", callback_data=f"adm:setlim:{uid}:50", style="primary")],
-                    [styled_btn("100 / day", callback_data=f"adm:setlim:{uid}:100", style="primary"),
-                     styled_btn("250 / day", callback_data=f"adm:setlim:{uid}:250", style="primary")],
-                    [styled_btn("♾️ Unlimited", callback_data=f"adm:setlim:{uid}:0", style="success"),
+                    [styled_btn("⛔ 0 / day (Stop)", callback_data=f"adm:setlim:{uid}:0", style="danger"),
+                     styled_btn("25 / day", callback_data=f"adm:setlim:{uid}:25", style="primary")],
+                    [styled_btn("50 / day", callback_data=f"adm:setlim:{uid}:50", style="primary"),
+                     styled_btn("100 / day", callback_data=f"adm:setlim:{uid}:100", style="primary")],
+                    [styled_btn("♾️ Unlimited", callback_data=f"adm:setlim:{uid}:-1", style="success"),
                      styled_btn("✏️ Custom", callback_data=f"adm:setlim_c:{uid}", style="primary")],
                     [styled_btn("⬅️ Back", callback_data=f"adm:user:{uid}", style="primary")],
                 ])
-                await _edit_card(q.message, f"<b>🎯 SET DAILY CREDIT LIMIT</b>\n<b>User ID: <code>{uid}</code></b>", kb)
+                await _edit_card(q.message, f"<b>🎯 SET DAILY CREDIT LIMIT</b>\n<b>User ID: <code>{uid}</code></b>\n<i>0 = Stop (0 credits) · -1 = Unlimited</i>", kb)
             elif sub == "setlim" and len(parts) >= 4:
                 uid, lim_v = int(parts[2]), int(parts[3])
                 u = db.query(BotUser).filter(BotUser.chat_id == uid).first()
                 if u:
-                    u.daily_credit_limit = max(0, lim_v)
+                    u.daily_credit_limit = max(-1, lim_v)
+                    if u.daily_credit_limit == 0:
+                        db.query(Alert).filter(Alert.chat_id == uid, Alert.is_active == True).update({"is_active": False})
                     db.commit()
                 r_h, f_h, kb = _render_admin_user_detail_bundle(db, uid)
                 await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb)
@@ -7696,7 +7703,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 uid = int(parts[2])
                 PENDING_INPUT[chat_id] = {"mode": "user_credit_limit", "target_uid": uid}
                 await q.message.reply_text(
-                    f"<b>✏️ Send daily credit limit for user <code>{uid}</code> (0 = unlimited):</b>",
+                    f"<b>✏️ Send daily credit limit for user <code>{uid}</code> (0 = stop/0 credits · -1 = unlimited):</b>",
                     parse_mode=ParseMode.HTML,
                     reply_markup=InlineKeyboardMarkup([[styled_btn("❌ Cancel", callback_data="cfg:cancel", style="danger")]]),
                 )
@@ -9238,7 +9245,16 @@ async def _run_scheduled_checks_inner(context: ContextTypes.DEFAULT_TYPE, force_
         for prod in products:
             if prod.id in _IN_FLIGHT_PIDS:
                 continue
-            active_alerts = db.query(Alert).filter(Alert.product_id == prod.id, Alert.is_active == True).all()
+            _raw_alerts = db.query(Alert).filter(Alert.product_id == prod.id, Alert.is_active == True).all()
+            _today_s = _ist_today_str()
+            active_alerts = []
+            for _al in _raw_alerts:
+                if _is_admin(_al.chat_id):
+                    active_alerts.append(_al)
+                    continue
+                _ok_u, _, _ = check_user_credit_limit(db, _al.chat_id, False, _today_s)
+                if _ok_u:
+                    active_alerts.append(_al)
             if not force_all:
                 if not active_alerts:
                     continue
@@ -9843,6 +9859,8 @@ async def _notify_new_deploy(bot) -> None:
 
 async def cmd_web(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Direct shortcut to launch DMRX ALERT Telegram Mini-App WebView."""
+    if not await _ensure_access(update, context):
+        return
     msg = update.effective_message
     if not msg:
         return

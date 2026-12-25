@@ -1,4 +1,4 @@
-# DMRX ALERT | database.py | v78 · 22 Dec 2026 · 09:05 AM IST
+# DMRX ALERT | database.py | v79 · 26 Dec 2026 · 04:40 AM IST
 import os
 from datetime import datetime, timezone
 from sqlalchemy import (
@@ -156,7 +156,7 @@ class BotUser(Base):
     username = Column(String(120), default="")
     full_name = Column(String(200), default="")
     status = Column(String(20), default="pending", index=True)  # allowed, pending, blocked
-    daily_credit_limit = Column(Integer, default=100)            # 0 = unlimited
+    daily_credit_limit = Column(Integer, default=100)            # -1 = unlimited, 0 = stopped (0 credits)
     credits_used_today = Column(Integer, default=0)
     credits_used_total = Column(Integer, default=0)
     credits_reset_date = Column(String(16), default="")
@@ -354,7 +354,7 @@ def get_or_create_bot_user(
             username=(username or "")[:120],
             full_name=(full_name or "")[:200],
             status="allowed" if is_admin else "pending",
-            daily_credit_limit=0 if is_admin else max(0, int(default_limit)),
+            daily_credit_limit=-1 if is_admin else max(0, int(default_limit)),
             credits_used_today=0,
             credits_used_total=0,
             credits_reset_date="",
@@ -395,17 +395,22 @@ def _sync_user_daily_reset(u: BotUser, ist_today: str) -> bool:
 
 
 def check_user_credit_limit(db, chat_id: int, is_admin: bool, ist_today: str):
-    """Returns (allowed: bool, used_today: int, daily_limit: int). Admin is always allowed."""
-    if is_admin or not chat_id:
-        return True, 0, 0
+    """Returns (allowed: bool, used_today: int, daily_limit: int).
+    Convention: -1 = unlimited, 0 = 0 credits (STOPPED), >0 = daily quota. Admin is always allowed."""
+    if is_admin:
+        return True, 0, -1
+    if not chat_id:
+        return False, 0, 0
     u = db.query(BotUser).filter(BotUser.chat_id == chat_id).first()
-    if not u:
-        return True, 0, 100
+    if not u or u.status != "allowed":
+        return False, 0, 0
     if _sync_user_daily_reset(u, ist_today):
         db.commit()
-    lim = int(u.daily_credit_limit or 0)
+    lim = int(u.daily_credit_limit if u.daily_credit_limit is not None else 100)
     used = int(u.credits_used_today or 0)
-    if lim > 0 and used >= lim:
+    if lim < 0:
+        return True, used, -1
+    if lim == 0 or used >= lim:
         return False, used, lim
     return True, used, lim
 

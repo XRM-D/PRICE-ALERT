@@ -1,4 +1,4 @@
-# DMRX ALERT | webapp_app.py | v78 · 22 Dec 2026 · 09:05 AM IST
+# DMRX ALERT | webapp_app.py | v79 · 26 Dec 2026 · 04:40 AM IST
 """DMRX ALERT — Full-Feature Telegram Mini App (/app).
 
 Complete bot control inside Telegram WebView (all user & admin features):
@@ -106,6 +106,8 @@ def _require_allowed(db, chat_id: int) -> bool:
     if is_adm:
         return True
     user = db.query(BotUser).filter(BotUser.chat_id == chat_id).first()
+    if user and user.status == "blocked":
+        raise ApiError("⛔ Your access has been stopped by the admin.", 403)
     if not user or user.status != "allowed":
         raise ApiError("Access not approved yet. Send /start in the bot.", 403)
     return False
@@ -1190,6 +1192,10 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                     al = db.query(Alert).filter(Alert.chat_id == chat_id, Alert.product_id == pid).first()
                     if not w and not al:
                         raise ApiError("Product not found.", 404)
+                if bool(body.get("force", False)) and not is_adm:
+                    _ok_h, _u_h, _l_h = check_user_credit_limit(db, chat_id, False, _CTX["ist_today"]())
+                    if not _ok_h:
+                        raise ApiError(f"Daily credit limit reached ({_u_h}/{_l_h}). Contact admin.", 429)
                 h_fn = _CTX.get("history_json")
                 if h_fn:
                     try:
@@ -1443,16 +1449,20 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                 if not u:
                     raise ApiError("User not found.", 404)
                 u.status = st
+                if st == "blocked":
+                    db.query(Alert).filter(Alert.chat_id == target_cid, Alert.is_active == True).update({"is_active": False})
                 db.commit()
                 return 200, {"ok": True}
             if name == "admin/user/limit":
                 _require_admin(chat_id)
                 target_cid = _int(body, "cid", -10**15, 10**15)
-                lim = _int(body, "limit", 0, 100000)
+                lim = _int(body, "limit", -1, 100000)
                 u = db.query(BotUser).filter(BotUser.chat_id == target_cid).first()
                 if not u:
                     raise ApiError("User not found.", 404)
                 u.daily_credit_limit = lim
+                if lim == 0:
+                    db.query(Alert).filter(Alert.chat_id == target_cid, Alert.is_active == True).update({"is_active": False})
                 db.commit()
                 return 200, {"ok": True}
             if name == "admin/user/links":
@@ -3421,7 +3431,7 @@ function viewAdmin() {
           <span class="mpill" style="color:${u.status==='allowed'?'var(--ok)':'var(--err)'}">${esc(u.status)}</span>
         </div>
         <div style="font-size:11px;color:var(--muted)">
-          ID: <b style="color:var(--text)">${u.cid}</b> · Links: ${u.links} · Alerts: ${u.alerts} · Today: ${u.cr_today} cr · Limit: ${u.lim > 0 ? u.lim : '∞'}
+          ID: <b style="color:var(--text)">${u.cid}</b> · Links: ${u.links} · Alerts: ${u.alerts} · Today: ${u.cr_today} cr · Limit: ${u.lim < 0 ? '∞' : (u.lim === 0 ? '0 (Stopped)' : u.lim)}
         </div>
         <div class="brow c4">
           <button class="btn sm" data-act="userLinks" data-cid="${u.cid}" data-name="${esc(u.name || u.cid)}">Links</button>
@@ -4402,8 +4412,8 @@ document.addEventListener('click', async (e) => {
     }
     if (act === 'userLimit') {
       openModal('Set Daily Credit Limit', `
-        <span class="lbl">0 = Unlimited</span>
-        <input class="inp" id="uLimInp" type="number" min="0" value="${Number(actEl.dataset.cur || 0)}">
+        <span class="lbl">0 = Stop (0 credits) · -1 = Unlimited</span>
+        <input class="inp" id="uLimInp" type="number" min="-1" value="${Number(actEl.dataset.cur != null ? actEl.dataset.cur : 0)}">
         <button class="btn pri" data-act="saveUserLim" data-cid="${actEl.dataset.cid}">Save Limit</button>
       `);
       return;
